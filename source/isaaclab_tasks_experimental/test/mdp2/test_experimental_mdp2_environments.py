@@ -5,11 +5,14 @@
 
 """Smoke tests that build and step every registered experimental MDP2 task on Newton MJWarp."""
 
+import os
+
 import gymnasium as gym
 import isaaclab_tasks_experimental  # noqa: F401
 import pytest
 import torch
 from isaaclab_experimental import mdp2
+from isaaclab_tasks_experimental.mdp2.tracking_humanoid import g1_env_cfg as g1_tracking
 
 from isaaclab.sim import SimulationContext
 from isaaclab.utils import replace
@@ -32,12 +35,23 @@ NUM_GRAPHS = {
 """Graphs that a captured step replays: one for PD actuators, and two for actuator networks from Torch checkpoints,
 which Newton cannot capture, so the physics and the scene reset run between the graphs."""
 
+DOWNLOADED_FILES = {
+    "Isaac-Tracking-G1-MDP2": os.path.join(g1_tracking.MOTIONS_DIR, f"{g1_tracking.WINDOWS['walk'][0]}.csv"),
+}
+"""Files that a task reads and the repository does not hold, see the README next to them."""
+
 
 @pytest.mark.parametrize("task_name", MDP2_TASKS)
 def test_mdp2_environment_resets_and_steps(task_name):
+    if task_name in DOWNLOADED_FILES and not os.path.exists(DOWNLOADED_FILES[task_name]):
+        pytest.skip(f"{DOWNLOADED_FILES[task_name]} is not downloaded")
     env_cfg, _ = resolve_task_config(task_name, None, overrides=["physics=newton_mjwarp"])
     env_cfg.sim.device = "cuda:0"
     env_cfg.scene.num_envs = 4
+    # Tasks that split their worlds in fixed counts get one world per task.
+    if env_cfg.task.worlds is not None:
+        env_cfg.scene.num_envs = len(env_cfg.task.worlds)
+        env_cfg.task = replace(env_cfg.task, worlds=dict.fromkeys(env_cfg.task.worlds, 1))
     env = gym.make(task_name, cfg=env_cfg)
     try:
         obs, _ = env.reset(seed=0)
