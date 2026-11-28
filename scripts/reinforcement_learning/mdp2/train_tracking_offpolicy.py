@@ -17,13 +17,13 @@ import copy
 import time
 
 import gymnasium as gym
+import isaaclab_tasks_experimental  # noqa: F401
 import torch
 import warp as wp
+from isaaclab_tasks_experimental.mdp2.tracking_humanoid.humanoid_env_cfg import humanoid_task
 from ppo import Normalizer, mlp
 
 import isaaclab_tasks  # noqa: F401
-import isaaclab_tasks_experimental  # noqa: F401
-from isaaclab_tasks_experimental.mdp2.tracking_humanoid.humanoid_env_cfg import humanoid_task
 from isaaclab_tasks.utils import load_cfg_from_registry
 from isaaclab_tasks.utils.hydra import resolve_presets
 

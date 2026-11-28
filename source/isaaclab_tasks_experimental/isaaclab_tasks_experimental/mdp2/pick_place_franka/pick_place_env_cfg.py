@@ -20,7 +20,6 @@ The task is composed from three partial configs, as an evaluation framework comp
 task: :data:`SCENE`, :data:`EMBODIMENT`, and :data:`TASK`.
 """
 
-from . import mdp
 from isaaclab_experimental import mdp2
 from isaaclab_experimental.envs import MDP2RLEnvCfg, ResetStep
 from isaaclab_experimental.mdp2 import mdp as mdp2_mdp
@@ -34,6 +33,8 @@ from isaaclab.sensors import CameraCfg
 from isaaclab.utils import configclass, replace
 
 from isaaclab_assets.robots.franka import FRANKA_PANDA_HIGH_PD_CFG
+
+from . import mdp
 
 robot = mdp2.Entity("robot")
 cube = mdp2.Entity("cube")
