@@ -10,15 +10,28 @@ import math
 from isaaclab_experimental import mdp2
 from isaaclab_experimental.mdp2 import mdp
 from isaaclab_isaacsim.sim.schemas import PhysxRigidBodyCfg
+from isaaclab_neural.physics import NeRDSolverCfg
+from isaaclab_newton.physics import NewtonCfg
 from isaaclab_newton.sim.schemas import MujocoRigidBodyCfg
 
+from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass, replace
 
+from isaaclab_tasks.core.reach import reach_env_cfg as core_reach
 from isaaclab_tasks.core.reach.reach_env_cfg import ReachSceneCfg
+from isaaclab_tasks.utils import preset
 
 from isaaclab_assets import FRANKA_PANDA_CFG
 
-from .reach_env_cfg import REACH_TASK, ReachMDP2EnvCfg, joint_limits, joint_state, pose_tracking, robot
+from .reach_env_cfg import (
+    REACH_TASK,
+    ReachMDP2EnvCfg,
+    ReachPhysicsCfg,
+    joint_limits,
+    joint_state,
+    pose_tracking,
+    robot,
+)
 
 franka_arm = robot.joints("panda_joint.*")
 
@@ -103,8 +116,33 @@ FRANKA_TASK = replace(
 
 
 @configclass
-class FrankaReachMDP2EnvCfg(ReachMDP2EnvCfg):
-    """Franka joint-position Reach on MJWarp."""
+class FrankaReachPhysicsCfg(ReachPhysicsCfg):
+    """Newton physics presets of the Franka Reach task, with its neural model."""
 
+    # A neural model of the arm stands in for the solver, one model step per control step, as in the MDP1 task.
+    newton_nerd: NewtonCfg = replace(
+        core_reach.ReachPhysicsCfg().newton_nerd,
+        solver_cfg=NeRDSolverCfg(checkpoint="logs/neural/reach_franka/flashnerd.pt", articulation="{ENV_REGEX_NS}/Robot"),
+    )
+
+
+_SIM = ReachMDP2EnvCfg().sim
+
+
+@configclass
+class FrankaReachMDP2EnvCfg(ReachMDP2EnvCfg):
+    """Franka joint-position Reach on MJWarp.
+
+    ``physics=newton_nerd`` steps the arm with a neural model instead of a solver, with the changes of the MDP1 task's
+    preset: one physics step of a whole control period per control step.
+    """
+
+    decimation: int = preset(default=4, newton_nerd=1)
+    sim: SimulationCfg = replace(
+        _SIM,
+        dt=preset(default=_SIM.dt, newton_nerd=4 * _SIM.dt),
+        render_interval=preset(default=_SIM.render_interval, newton_nerd=1),
+        physics=FrankaReachPhysicsCfg(),
+    )
     scene: ReachSceneCfg = ReachSceneCfg(num_envs=4096, env_spacing=2.5, robot=FRANKA_ROBOT_CFG)
     task: mdp2.TaskCfg = FRANKA_TASK

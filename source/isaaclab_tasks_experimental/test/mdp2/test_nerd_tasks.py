@@ -22,6 +22,7 @@ NERD_TASKS = {
     # Task: (physics preset, policy observation and action dimensions of the MDP1 task under the same preset)
     "IsaacContrib-Velocity-Flat-AnymalC-MDP2": ("newton_nerd", 48, 12),
     "Isaac-Reorient-Cube-Allegro-MDP2": ("newton_mjwarp_nerd", 124, 16),
+    "Isaac-Reach-Franka-MDP2": ("newton_nerd", 32, 7),
 }
 
 
