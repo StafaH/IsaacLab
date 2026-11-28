@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING, Any
 
 from isaaclab.utils import to_dict
@@ -32,11 +33,27 @@ def configure_rsl_rl_env_cfg(env_cfg: Any, agent_cfg: RslRlBaseRunnerCfg, *, inf
 
     if isinstance(agent_cfg, RslRlSuperMimicRunnerCfg):
         agent_cfg.algorithm.task_cfg.configure_env(env_cfg, agent_cfg, inference=inference)
+        if _is_mdp2_cfg(env_cfg):
+            # The task of an MDP2 environment holds its observation groups as dicts of term uses.
+            if "history" in agent_cfg.obs_groups["actor"]:
+                raise ValueError("SuperMimic's policy history is not supported on MDP2 environments.")
+            for term in agent_cfg.separate_goal_terms:
+                env_cfg.task.observations["policy"][term] = None
+            return
         for term in agent_cfg.separate_goal_terms:
             setattr(env_cfg.observations.policy, term, None)
         if "history" in agent_cfg.obs_groups["actor"]:
             env_cfg.observations.policy.history_length = agent_cfg.algorithm.history_length
             env_cfg.observations.policy.flatten_history_dim = False
+
+
+def _is_mdp2_cfg(env_cfg: Any) -> bool:
+    """Whether the configuration is of an MDP2 environment, when ``isaaclab_experimental`` is installed."""
+    with contextlib.suppress(ImportError):
+        from isaaclab_experimental.envs import MDP2RLEnvCfg
+
+        return isinstance(env_cfg, MDP2RLEnvCfg)
+    return False
 
 
 def wrap_rsl_rl_env(env: Any, agent_cfg: RslRlBaseRunnerCfg) -> RslRlVecEnvWrapper:
