@@ -11,3 +11,5 @@
   ``isaaclab_experimental.mdp2.mdp.reset_to_states`` with 1024 reset states per object, most of them pre-grasps.
 * Added ``Isaac-HIL-Humanoid-Walk-MDP2``, hybrid imitation learning of the 28-DoF humanoid: its worlds split between
   tracking clips and reaching goals in their style, with one policy.
+* Added ``Isaac-Velocity-Flat-G1-Style-MDP2`` and ``Isaac-Velocity-Flat-UnitreeGo2-Style-MDP2``, where half of the
+  worlds of the G1 and Go2 flat velocity tasks follow their commands in the style of motion clips.

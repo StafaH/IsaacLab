@@ -13,6 +13,8 @@ import pytest
 import torch
 from isaaclab_experimental import mdp2
 from isaaclab_tasks_experimental.mdp2.tracking_humanoid import g1_env_cfg as g1_tracking
+from isaaclab_tasks_experimental.mdp2.velocity_style import g1_env_cfg as g1_style
+from isaaclab_tasks_experimental.mdp2.velocity_style import go2_env_cfg as go2_style
 
 from isaaclab.sim import SimulationContext
 from isaaclab.utils import replace
@@ -37,6 +39,8 @@ which Newton cannot capture, so the physics and the scene reset run between the 
 
 DOWNLOADED_FILES = {
     "Isaac-Tracking-G1-MDP2": os.path.join(g1_tracking.MOTIONS_DIR, f"{g1_tracking.WINDOWS['walk'][0]}.csv"),
+    "Isaac-Velocity-Flat-G1-Style-MDP2": g1_style.CLIPS["motion_files"][0],
+    "Isaac-Velocity-Flat-UnitreeGo2-Style-MDP2": go2_style.CLIPS["motion_files"][0],
 }
 """Files that a task reads and the repository does not hold, see the README next to them."""
 
