@@ -137,6 +137,7 @@ def _reorient_command(
     world: int,
     command: wp.array2d(dtype=float),
     default_root_pose: wp.array(dtype=wp.transformf),
+    goals: wp.array(dtype=float),
     init_pos_offset: wp.vec3f,
     rng: wp.int32,
 ):
@@ -144,6 +145,7 @@ def _reorient_command(
     for axis in range(3):
         command[world, axis] = position[axis]
     _write_goal_quat(world, command, rng)
+    goals[world] = 0.0
 
 
 @wp.func
@@ -164,6 +166,7 @@ def _reorient_command_torch(
     mask: torch.Tensor,
     command: torch.Tensor,
     default_root_pose: torch.Tensor,
+    goals: torch.Tensor,
     rng: torch.Tensor,
     *,
     init_pos_offset: tuple[float, float, float],
@@ -172,6 +175,7 @@ def _reorient_command_torch(
     position = [default_root_pose[:, axis] + offset for axis, offset in enumerate(init_pos_offset)]
     goal = torch.cat([torch.stack(position, dim=-1), _random_quat_torch(rng, 0)], dim=-1)
     command.copy_(torch.where(mask[:, None], goal, command))
+    goals.masked_fill_(mask, 0.0)
 
 
 def _resample_on_success_torch(
@@ -202,6 +206,7 @@ SO(3), as MDP1's ``ReorientCommand``.
 
 Every step after the rewards, a world whose orientation error is below ``success_threshold`` draws a new goal
 orientation and counts a reached goal in its state ``goals``. Rewards therefore see the goal that the step reached.
+Command state outlives resets, so a sample, which comes only with a reset, restarts the count.
 """
 
 
@@ -252,9 +257,7 @@ def _root_lin_vel_w(world: int, axis: int, root_com_vel_w: wp.array(dtype=wp.spa
     return wp.spatial_top(root_com_vel_w[world])[axis]
 
 
-root_lin_vel_w = Term(
-    torch=lambda root_com_vel_w: root_com_vel_w[:, :3], warp=_root_lin_vel_w, shape=("worlds", 3)
-)
+root_lin_vel_w = Term(torch=lambda root_com_vel_w: root_com_vel_w[:, :3], warp=_root_lin_vel_w, shape=("worlds", 3))
 """Linear velocity of the center of mass in the world frame [m/s]."""
 
 
@@ -263,9 +266,7 @@ def _root_ang_vel_w(world: int, axis: int, root_com_vel_w: wp.array(dtype=wp.spa
     return wp.spatial_bottom(root_com_vel_w[world])[axis]
 
 
-root_ang_vel_w = Term(
-    torch=lambda root_com_vel_w: root_com_vel_w[:, 3:6], warp=_root_ang_vel_w, shape=("worlds", 3)
-)
+root_ang_vel_w = Term(torch=lambda root_com_vel_w: root_com_vel_w[:, 3:6], warp=_root_ang_vel_w, shape=("worlds", 3))
 """Angular velocity in the world frame [rad/s]."""
 
 
@@ -373,8 +374,8 @@ def _reset_object_torch(
 
 reset_object = Term(torch=_reset_object_torch, warp=_reset_object, random=True)
 """Set the object to its default position plus uniform offsets from ``position_range`` (x, y, z pairs [m]), an
-orientation drawn uniformly from SO(3), and its default velocity, as MDP1's ``reset_root_state_with_random_orientation``.
-"""
+orientation drawn uniformly from SO(3), and its default velocity, as MDP1's
+``reset_root_state_with_random_orientation``."""
 
 
 @wp.func
