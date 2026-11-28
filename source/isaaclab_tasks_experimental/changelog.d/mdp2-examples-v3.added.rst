@@ -21,3 +21,5 @@
   in one simulation.
 * Added ``Isaac-Skills-UnitreeGo2-MDP2``, whose worlds split between Go2 skills that one policy learns.
 * Added ``Isaac-Manipulation-KukaAllegro-MDP2``, lifting and placing with the Kuka Allegro in split worlds.
+* Added ``Isaac-PickPlace-Franka-MDP2``, a Franka pick-and-place with DROID's cameras and actions, composed from a
+  scene, an embodiment, and a task, to evaluate vision-language-action policies with an episode budget.
