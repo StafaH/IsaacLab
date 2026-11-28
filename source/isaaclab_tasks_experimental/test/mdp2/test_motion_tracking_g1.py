@@ -29,26 +29,30 @@ def motion_file() -> str:
     return motion_file
 
 
-def mdp1_layout() -> tuple[dict[str, tuple], list[str], list[str]]:
-    """The observation shapes, reward terms, and termination terms of the MDP1 task, with few worlds."""
+@pytest.fixture(scope="module")
+def mdp1(motion_file: str) -> tuple[dict[str, tuple], list[str], list[str], object]:
+    """The observation shapes with the state_obs preset, reward terms, termination terms, and differentiable task of
+    the MDP1 task, with few worlds."""
     from isaaclab.envs import ManagerBasedRLEnv
 
     from isaaclab_tasks.core.motion_tracking.config.g1.env_cfg import G1MotionTrackingEnvCfg
+    from isaaclab_tasks.core.motion_tracking.supermimic import MotionTrackingTask
     from isaaclab_tasks.utils.hydra import resolve_presets
 
-    cfg = resolve_presets(G1MotionTrackingEnvCfg())
+    cfg = resolve_presets(G1MotionTrackingEnvCfg(), ("state_obs",))
     cfg.scene.num_envs = 2
     cfg.sim.device = "cuda:0"
     env = ManagerBasedRLEnv(cfg)
     try:
         observations, _ = env.reset()
         shapes = {group: tuple(values.shape[1:]) for group, values in observations.items()}
-        return shapes, env.reward_manager.active_terms, env.termination_manager.active_terms
+        task = MotionTrackingTask(env, device=env.device)
+        return shapes, env.reward_manager.active_terms, env.termination_manager.active_terms, task
     finally:
         env.close()
 
 
-def test_resets_onto_the_reference_and_steps_as_one_graph_like_mdp1(motion_file: str):
+def test_resets_onto_the_reference_and_steps_as_one_graph_like_mdp1(motion_file: str, mdp1):
     from isaaclab_experimental import mdp2
     from isaaclab_experimental.envs import MDP2RLEnv
     from isaaclab_tasks_experimental.mdp2.motion_tracking_g1.env_cfg import (
@@ -58,7 +62,7 @@ def test_resets_onto_the_reference_and_steps_as_one_graph_like_mdp1(motion_file:
 
     from isaaclab_tasks.utils.hydra import resolve_presets
 
-    shapes, rewards, terminations = mdp1_layout()
+    shapes, rewards, terminations, _ = mdp1
 
     cfg = resolve_presets(G1MotionTrackingEnvCfg())
     cfg.sim.physics = G1MotionTrackingPhysicsCfg().newton_mjwarp
@@ -71,7 +75,9 @@ def test_resets_onto_the_reference_and_steps_as_one_graph_like_mdp1(motion_file:
     env = MDP2RLEnv(cfg)
     try:
         observations, _ = env.reset()
-        assert {group: tuple(values.shape[1:]) for group, values in observations.items()} == shapes
+        assert {group: tuple(values.shape[1:]) for group, values in observations.items()} == {
+            group: shapes[group] for group in ("policy", "critic")
+        }
         assert list(cfg.task.rewards) == rewards and list(cfg.task.terminations) == terminations
 
         # Root, joints, and forward kinematics of the anchor match the clip, in the robot's joint and body order.
@@ -111,7 +117,7 @@ def test_resets_onto_the_reference_and_steps_as_one_graph_like_mdp1(motion_file:
         env.close()
 
 
-def test_supermimic_heads_match_the_environment_and_mdp1(motion_file: str):
+def test_supermimic_heads_match_the_environment_and_mdp1(motion_file: str, mdp1):
     """The state_obs groups have MDP1's layout, and the differentiable task gives the environment's rewards and
     terminations, and MDP1's task's values, on the environment's transitions."""
     from isaaclab_experimental.envs import MDP2RLEnv
@@ -121,37 +127,23 @@ def test_supermimic_heads_match_the_environment_and_mdp1(motion_file: str):
     from isaaclab_tasks_experimental.mdp2.motion_tracking_g1.env_cfg import G1MotionTrackingEnvCfg
     from isaaclab_tasks_experimental.mdp2.motion_tracking_g1.supermimic import MotionTrackingTask
 
-    from isaaclab.envs import ManagerBasedRLEnv
-
     from isaaclab_rl.entrypoints.backends.runner_rsl_rl import configure_rsl_rl_env_cfg
 
-    from isaaclab_tasks.core.motion_tracking.config.g1.agents.rsl_rl_supermimic_cfg import (
-        G1MotionSuperMimicRunnerCfg as MDP1RunnerCfg,
-    )
-    from isaaclab_tasks.core.motion_tracking.config.g1.env_cfg import G1MotionTrackingEnvCfg as MDP1EnvCfg
-    from isaaclab_tasks.core.motion_tracking.supermimic import MotionTrackingTask as MDP1MotionTrackingTask
     from isaaclab_tasks.utils.hydra import resolve_presets
 
-    def configure(cfg, agent_cfg, num_envs):
-        cfg = resolve_presets(cfg, ("state_obs",))
-        cfg.scene.num_envs = num_envs
-        cfg.sim.device = "cuda:0"
-        cfg.seed = 0
-        configure_rsl_rl_env_cfg(cfg, agent_cfg)
-        return cfg
+    shapes, _, _, reference = mdp1
+    cfg = resolve_presets(G1MotionTrackingEnvCfg(), ("state_obs",))
+    cfg.scene.num_envs = 32
+    cfg.sim.device = "cuda:0"
+    cfg.seed = 0
+    configure_rsl_rl_env_cfg(cfg, G1MotionSuperMimicRunnerCfg())
 
-    env = ManagerBasedRLEnv(configure(MDP1EnvCfg(), MDP1RunnerCfg(), 2))
+    env = MDP2RLEnv(cfg)
     try:
         observations, _ = env.reset()
-        shapes = {group: tuple(values.shape[1:]) for group, values in observations.items()}
-        reference = MDP1MotionTrackingTask(env, device=env.device)
-    finally:
-        env.close()
-
-    env = MDP2RLEnv(configure(G1MotionTrackingEnvCfg(), G1MotionSuperMimicRunnerCfg(), 32))
-    try:
-        observations, _ = env.reset()
-        assert {group: tuple(values.shape[1:]) for group, values in observations.items()} == shapes
+        # The agent moves the reference joint command from the policy group to the actor goal.
+        expected = {**shapes, "policy": (shapes["policy"][0] - shapes["actor_goal"][0],)}
+        assert {group: tuple(values.shape[1:]) for group, values in observations.items()} == expected
         task = MotionTrackingTask(env, device=env.device)
         assert list(task.rewards) == list(reference.rewards) and task.num_labels == reference.num_labels
 
