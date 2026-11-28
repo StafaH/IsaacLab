@@ -7,3 +7,5 @@
   scene, physics, clip, and agent.
 * Added ``Isaac-Lift-KukaAllegro-Camera-MDP2``, the Kuka Allegro lift with MDP1's base camera, whose 64x64 image the
   policy reads, rendered again after resets as MDP1 does.
+* Added ``Isaac-Lift-Franka-MDP2``, a port of MDP1's ``Isaac-Lift-Franka`` that resets through
+  ``isaaclab_experimental.mdp2.mdp.reset_to_states`` with 1024 reset states per object, most of them pre-grasps.
