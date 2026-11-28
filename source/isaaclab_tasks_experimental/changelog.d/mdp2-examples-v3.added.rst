@@ -15,3 +15,5 @@
   worlds of the G1 and Go2 flat velocity tasks follow their commands in the style of motion clips.
 * Added ``Isaac-RewardSearch-Humanoid-Walk-MDP2``, whose worlds split between weightings of the rewards of the
   humanoid tracking task.
+* Added ``Isaac-Interfaces-G1-MDP2``, G1 motion tracking told to the policy through one of several target
+  interfaces.
