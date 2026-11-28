@@ -9,3 +9,5 @@
   policy reads, rendered again after resets as MDP1 does.
 * Added ``Isaac-Lift-Franka-MDP2``, a port of MDP1's ``Isaac-Lift-Franka`` that resets through
   ``isaaclab_experimental.mdp2.mdp.reset_to_states`` with 1024 reset states per object, most of them pre-grasps.
+* Added ``Isaac-HIL-Humanoid-Walk-MDP2``, hybrid imitation learning of the 28-DoF humanoid: its worlds split between
+  tracking clips and reaching goals in their style, with one policy.
