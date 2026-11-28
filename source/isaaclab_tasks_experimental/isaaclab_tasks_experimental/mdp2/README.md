@@ -51,6 +51,7 @@ to download them, and their tests skip without them.
 | `Isaac-Tracking-Humanoid-LiveEval-MDP2` | `tracking_humanoid` | train.py, or mdp2/train_tracking_live.py for its split | - | Walk tracking with noise-free evaluation worlds in the training simulation. |
 | `Isaac-Tracking-G1-MDP2` | `tracking_humanoid` | mdp2/train_tracking.py --robot g1 | - | Track retargeted LAFAN1 clips with the 29-DoF G1 (downloaded clips). |
 | `Isaac-Motion-Tracking-G1-MDP2` | `motion_tracking_g1` | train.py | `Isaac-Motion-Tracking-G1` | MDP1's whole-body G1 tracking on its scene, physics, clip, and agent. |
+| `Isaac-Motion-Tracking-G1-MDP2` | `motion_tracking_g1` | train.py `--agent rsl_rl_supermimic_cfg_entry_point presets=state_obs` | `Isaac-Motion-Tracking-G1` (same agent) | The same task trained with SuperMimic, through a world model and its differentiable task. |
 | `Isaac-Recovery-Humanoid-Dance-MDP2` | `recovery` | mdp2/train_tracking.py --pushes half | `mdp1_baselines.py recovery` | Track the dance clip, pushed in half of the worlds. |
 | `Isaac-RewardSearch-Humanoid-Walk-MDP2` | `reward_search` | mdp2/train_reward_search.py | `mdp1_baselines.py reward_search` | Split the worlds between weightings of the tracking rewards. |
 | `Isaac-HIL-Humanoid-Walk-MDP2` | `hil` | mdp2/train_hil.py | `mdp1_baselines.py hil` | Track clips in some worlds and reach goals in their style in the others. |
