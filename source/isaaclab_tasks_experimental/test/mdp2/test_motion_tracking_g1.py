@@ -56,9 +56,11 @@ def test_resets_onto_the_reference_and_steps_as_one_graph_like_mdp1(motion_file:
         G1MotionTrackingPhysicsCfg,
     )
 
+    from isaaclab_tasks.utils.hydra import resolve_presets
+
     shapes, rewards, terminations = mdp1_layout()
 
-    cfg = G1MotionTrackingEnvCfg()
+    cfg = resolve_presets(G1MotionTrackingEnvCfg())
     cfg.sim.physics = G1MotionTrackingPhysicsCfg().newton_mjwarp
     cfg.sim.device = "cuda:0"
     cfg.scene.num_envs = NUM_ENVS
@@ -107,3 +109,4 @@ def test_resets_onto_the_reference_and_steps_as_one_graph_like_mdp1(motion_file:
         assert not ended.all() and torch.equal(observed[~ended], (start + 4)[~ended])
     finally:
         env.close()
+
