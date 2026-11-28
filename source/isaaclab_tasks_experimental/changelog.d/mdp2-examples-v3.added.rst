@@ -17,3 +17,5 @@
   humanoid tracking task.
 * Added ``Isaac-Interfaces-G1-MDP2``, G1 motion tracking told to the policy through one of several target
   interfaces.
+* Added ``Isaac-Distillation-Flat-UnitreeGo2-MDP2``, a privileged teacher and a student of the Go2 velocity task
+  in one simulation.
