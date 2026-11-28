@@ -20,3 +20,4 @@
 * Added ``Isaac-Distillation-Flat-UnitreeGo2-MDP2``, a privileged teacher and a student of the Go2 velocity task
   in one simulation.
 * Added ``Isaac-Skills-UnitreeGo2-MDP2``, whose worlds split between Go2 skills that one policy learns.
+* Added ``Isaac-Manipulation-KukaAllegro-MDP2``, lifting and placing with the Kuka Allegro in split worlds.
