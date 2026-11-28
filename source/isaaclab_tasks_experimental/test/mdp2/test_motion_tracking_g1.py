@@ -110,3 +110,116 @@ def test_resets_onto_the_reference_and_steps_as_one_graph_like_mdp1(motion_file:
     finally:
         env.close()
 
+
+def test_supermimic_heads_match_the_environment_and_mdp1(motion_file: str):
+    """The state_obs groups have MDP1's layout, and the differentiable task gives the environment's rewards and
+    terminations, and MDP1's task's values, on the environment's transitions."""
+    from isaaclab_experimental.envs import MDP2RLEnv
+    from isaaclab_tasks_experimental.mdp2.motion_tracking_g1.agents.rsl_rl_supermimic_cfg import (
+        G1MotionSuperMimicRunnerCfg,
+    )
+    from isaaclab_tasks_experimental.mdp2.motion_tracking_g1.env_cfg import G1MotionTrackingEnvCfg
+    from isaaclab_tasks_experimental.mdp2.motion_tracking_g1.supermimic import MotionTrackingTask
+
+    from isaaclab.envs import ManagerBasedRLEnv
+
+    from isaaclab_rl.entrypoints.backends.runner_rsl_rl import configure_rsl_rl_env_cfg
+
+    from isaaclab_tasks.core.motion_tracking.config.g1.agents.rsl_rl_supermimic_cfg import (
+        G1MotionSuperMimicRunnerCfg as MDP1RunnerCfg,
+    )
+    from isaaclab_tasks.core.motion_tracking.config.g1.env_cfg import G1MotionTrackingEnvCfg as MDP1EnvCfg
+    from isaaclab_tasks.core.motion_tracking.supermimic import MotionTrackingTask as MDP1MotionTrackingTask
+    from isaaclab_tasks.utils.hydra import resolve_presets
+
+    def configure(cfg, agent_cfg, num_envs):
+        cfg = resolve_presets(cfg, ("state_obs",))
+        cfg.scene.num_envs = num_envs
+        cfg.sim.device = "cuda:0"
+        cfg.seed = 0
+        configure_rsl_rl_env_cfg(cfg, agent_cfg)
+        return cfg
+
+    env = ManagerBasedRLEnv(configure(MDP1EnvCfg(), MDP1RunnerCfg(), 2))
+    try:
+        observations, _ = env.reset()
+        shapes = {group: tuple(values.shape[1:]) for group, values in observations.items()}
+        reference = MDP1MotionTrackingTask(env, device=env.device)
+    finally:
+        env.close()
+
+    env = MDP2RLEnv(configure(G1MotionTrackingEnvCfg(), G1MotionSuperMimicRunnerCfg(), 32))
+    try:
+        observations, _ = env.reset()
+        assert {group: tuple(values.shape[1:]) for group, values in observations.items()} == shapes
+        task = MotionTrackingTask(env, device=env.device)
+        assert list(task.rewards) == list(reference.rewards) and task.num_labels == reference.num_labels
+
+        generator = torch.Generator(env.device).manual_seed(0)
+        previous = torch.zeros(env.num_envs, task.action_history_length, task.num_actions, device=env.device)
+        terminations = 0
+        for _ in range(30):
+            actions = 0.2 * torch.randn(env.num_envs, task.num_actions, device=env.device, generator=generator)
+            successors, rewards, terminated, truncated, extras = env.step(actions)
+            done = terminated | truncated
+            # The successors of the worlds that ended are their observations before the reset.
+            final = {
+                key: torch.where(done[:, None], extras["final_obs"][key], successors[key])
+                for key in ("state", "labels")
+            }
+            state = task.representation.unflatten(observations["state"])
+            successor = task.representation.unflatten(final["state"])
+            goal = observations["goal"]
+            args = (state, actions, successor, goal, previous, final["labels"])
+            torch.testing.assert_close(task.reward(*args), rewards, atol=1e-5, rtol=0.0)
+            margins = torch.stack(task._termination_margins(successor, goal), -1)
+            assert torch.equal(margins.amax(-1) > 0, terminated)
+            terminations += int(terminated.sum())
+            # MDP1's task gives the same values for the same transitions.
+            for name, value in reference.reward_terms(*args).items():
+                torch.testing.assert_close(task.reward_terms(*args)[name], value, atol=1e-6, rtol=0.0)
+            torch.testing.assert_close(
+                task.termination_prob(successor, goal), reference.termination_prob(successor, goal), atol=1e-6, rtol=0
+            )
+            previous = torch.cat((previous[:, 1:], actions[:, None]), 1)
+            previous[done] = 0.0
+            observations = {key: value.clone() for key, value in successors.items()}
+        assert terminations > 0
+    finally:
+        env.close()
+
+
+def test_supermimic_trains_with_cuda_graphs(motion_file: str):
+    from isaaclab_experimental.envs import MDP2RLEnv
+    from isaaclab_tasks_experimental.mdp2.motion_tracking_g1.agents.rsl_rl_supermimic_cfg import (
+        G1MotionSuperMimicRunnerCfg,
+    )
+    from isaaclab_tasks_experimental.mdp2.motion_tracking_g1.env_cfg import G1MotionTrackingEnvCfg
+
+    from isaaclab_rl.entrypoints.backends.runner_rsl_rl import (
+        configure_rsl_rl_env_cfg,
+        create_rsl_rl_runner,
+        wrap_rsl_rl_env,
+    )
+
+    from isaaclab_tasks.utils.hydra import resolve_presets
+
+    cfg = resolve_presets(G1MotionTrackingEnvCfg(), ("state_obs",))
+    cfg.scene.num_envs = 16
+    cfg.sim.device = "cuda:0"
+    agent_cfg = G1MotionSuperMimicRunnerCfg()
+    agent_cfg.device = "cuda:0"
+    # Enough replay per step for learner updates within the steps.
+    agent_cfg.replay_ratio = 20_000
+    world_model = agent_cfg.algorithm.world_model_cfg
+    world_model.batch_size, world_model.num_updates = 64, 1
+    agent_cfg.algorithm.policy_batch_size, agent_cfg.algorithm.horizon = 64, 4
+    configure_rsl_rl_env_cfg(cfg, agent_cfg)
+    env = wrap_rsl_rl_env(MDP2RLEnv(cfg), agent_cfg)
+    try:
+        runner = create_rsl_rl_runner(env, agent_cfg)
+        assert runner.alg.use_cuda_graph
+        runner.learn(num_learning_iterations=30)
+        assert runner.alg.num_learner_updates > 0
+    finally:
+        env.close()
