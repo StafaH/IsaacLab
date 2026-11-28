@@ -7,11 +7,16 @@
 
 from isaaclab_experimental import mdp2
 from isaaclab_experimental.mdp2 import mdp
+from isaaclab_neural.physics import NeRDSolverCfg
+from isaaclab_newton.physics import NewtonCfg
 
+from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass, replace
 
+from isaaclab_tasks.contrib.velocity.config.anymal_c.flat_env_cfg import ANYMAL_C_NERD_TARGET_REACH
 from isaaclab_tasks.core.velocity.velocity_env_cfg import MySceneCfg
+from isaaclab_tasks.utils import preset
 
 from isaaclab_assets.robots.anymal import ANYMAL_C_CFG
 
@@ -84,13 +89,78 @@ _ANYMAL_C_MJWARP = replace(
     _FLAT_MJWARP, solver_cfg=replace(_FLAT_MJWARP.solver_cfg, njmax=120, nconmax=15, cone="elliptic", impratio=100.0)
 )
 
+# Under physics=newton_nerd, a neural model of the robot steps it, as in the MDP1 task: one model step per control step.
+_ANYMAL_C_NERD = replace(
+    _FLAT_MJWARP,
+    solver_cfg=NeRDSolverCfg(
+        checkpoint="logs/neural/anymal_c_flat/flashnerd.pt", articulation="{ENV_REGEX_NS}/Robot", precision="fp16"
+    ),
+    num_substeps=1,
+    # Keep contact sensors active when predicted feet hover just above the ground.
+    default_shape_cfg=replace(_FLAT_MJWARP.default_shape_cfg, margin=0.002),
+)
+
+
+@configclass
+class AnymalCFlatPhysicsCfg(FlatVelocityPhysicsCfg):
+    """Newton physics presets of the ANYmal C task, with its neural model."""
+
+    newton_mjwarp: NewtonCfg = _ANYMAL_C_MJWARP
+    newton_nerd: NewtonCfg = _ANYMAL_C_NERD
+    default: NewtonCfg = _ANYMAL_C_MJWARP
+
+
+_ROBOT = replace(ANYMAL_C_CFG, prim_path="{ENV_REGEX_NS}/Robot")
+_LEGS = _ROBOT.actuators["legs"]
+# The joint targets pass straight on to the model. The gains [N*m/rad, N*m*s/rad] only estimate the joint efforts that
+# the torque penalty reads.
+_NERD_ROBOT = replace(
+    _ROBOT,
+    actuators={
+        "legs": ImplicitActuatorCfg(
+            joint_names_expr=_LEGS.joint_names_expr,
+            stiffness=75.0,
+            damping=4.0,
+            actuator_effort_limit=_LEGS.actuator_effort_limit,
+            actuator_velocity_limit=_LEGS.actuator_velocity_limit,
+        )
+    },
+)
+
+# The joint targets [rad] stay within the range that the model was recorded on, whatever sets the actions. The model
+# carries the friction it was recorded with and stands for the nominal robot, so the startup events that set friction,
+# mass and center of mass are off.
+NERD_TASK = replace(
+    TASK,
+    actions={
+        "joint_pos": replace(
+            TASK.actions["joint_pos"],
+            clip={
+                joint: (angle - ANYMAL_C_NERD_TARGET_REACH, angle + ANYMAL_C_NERD_TARGET_REACH)
+                for joint, angle in _ROBOT.init_state.joint_pos.items()
+            },
+        )
+    },
+    events={**TASK.events, "physics_material": None, "add_base_mass": None, "base_com": None},
+)
+"""The MDP of the ANYmal C task under its neural model."""
+
 
 @configclass
 class AnymalCFlatMDP2EnvCfg(FlatVelocityEnvCfg):
-    """Flat-ground velocity tracking with ANYmal C."""
+    """Flat-ground velocity tracking with ANYmal C.
 
+    ``physics=newton_nerd`` steps the robot with a neural model instead of a solver, with the changes of the MDP1
+    task's preset: one 20 ms physics step per control step, joint targets passed on to the model and clipped to the
+    recorded range, and no startup randomization of the robot.
+    """
+
+    decimation: int = preset(default=4, newton_nerd=1)
     sim: SimulationCfg = replace(
-        _FLAT_DEFAULTS.sim, physics=FlatVelocityPhysicsCfg(newton_mjwarp=_ANYMAL_C_MJWARP, default=_ANYMAL_C_MJWARP)
+        _FLAT_DEFAULTS.sim,
+        dt=preset(default=_FLAT_DEFAULTS.sim.dt, newton_nerd=0.02),
+        render_interval=preset(default=_FLAT_DEFAULTS.sim.render_interval, newton_nerd=1),
+        physics=AnymalCFlatPhysicsCfg(),
     )
-    scene: MySceneCfg = replace(FLAT_TERRAIN_SCENE, robot=replace(ANYMAL_C_CFG, prim_path="{ENV_REGEX_NS}/Robot"))
-    task: mdp2.TaskCfg = TASK
+    scene: MySceneCfg = replace(FLAT_TERRAIN_SCENE, robot=preset(default=_ROBOT, newton_nerd=_NERD_ROBOT))
+    task: mdp2.TaskCfg = preset(default=TASK, newton_nerd=NERD_TASK)
