@@ -5,3 +5,5 @@
   task, so one policy learns to track and to recover.
 * Added ``Isaac-Motion-Tracking-G1-MDP2``, the MDP1 task ``Isaac-Motion-Tracking-G1`` written with MDP2 on the same
   scene, physics, clip, and agent.
+* Added ``Isaac-Lift-KukaAllegro-Camera-MDP2``, the Kuka Allegro lift with MDP1's base camera, whose 64x64 image the
+  policy reads, rendered again after resets as MDP1 does.
