@@ -29,7 +29,7 @@ from isaaclab_tasks.core.motion_tracking.config.g1.env_cfg import (
 from isaaclab_tasks.core.motion_tracking.config.g1.env_cfg import (
     G1MotionTrackingEnvCfg as MDP1G1MotionTrackingEnvCfg,
 )
-from isaaclab_tasks.utils import PresetCfg
+from isaaclab_tasks.utils import PresetCfg, preset
 
 from . import mdp as tracking
 
@@ -61,7 +61,7 @@ def motion_tracking_task(motion_file: str = MOTION.motion_file) -> mdp2.TaskCfg:
     step_dt = MDP1_CFG.sim.dt * MDP1_CFG.decimation
     frame_progress = {"start": clip["start"], "steps": mdp2.term_state("quantities.episode_steps", "steps")}
 
-    return mdp2.TaskCfg(
+    task = mdp2.TaskCfg(
         actions={
             "joint_pos": mdp2.Action(
                 tracking.joint_position,
@@ -315,10 +315,68 @@ def motion_tracking_task(motion_file: str = MOTION.motion_file) -> mdp2.TaskCfg:
                     "adaptive_lambda": MOTION.adaptive_lambda,
                     "adaptive_uniform_ratio": MOTION.adaptive_uniform_ratio,
                     "adaptive_alpha": MOTION.adaptive_alpha,
+                    "sampling_mode": MOTION.sampling_mode,
                 },
             ),
         },
     )
+    task.observations = preset(default=task.observations, state_obs={**task.observations, **state_observations()})
+    return task
+
+
+def state_observations() -> dict[str, dict[str, mdp2.Observation]]:
+    """Return the observation groups of model-based learning, those of MDP1's ``state_obs`` preset: the physical state,
+    the reference frame, the body masses, the self-collision events, the reference joints that the actor gets apart
+    from its policy group, and the reference as actions."""
+    root_link_vel = {"asset": robot, "root_link_pose_w": robot.root_link_pose_w, "root_com_vel_w": robot.root_com_vel_w}
+    reference = {"motion_frame": mdp2.quantities.next_motion_frame, "clip_joint_pos": clip["clip_joint_pos"]}
+    return {
+        "state": {
+            "root_pos": mdp2.Observation(
+                mdp.root_pos_w, inputs={"root_link_pose_w": robot.root_link_pose_w, "env_origins": scene.env_origins}
+            ),
+            "root_quat": mdp2.Observation(
+                mdp.root_quat_w, inputs={"root_link_pose_w": robot.root_link_pose_w}, params={"make_quat_unique": False}
+            ),
+            "root_lin_vel": mdp2.Observation(tracking.root_link_vel_w, inputs=root_link_vel, params={"angular": False}),
+            "root_ang_vel": mdp2.Observation(tracking.root_link_vel_w, inputs=root_link_vel, params={"angular": True}),
+            "joint_pos": mdp2.Observation(mdp.joint_pos, inputs={"joint_pos": robot.joint_pos, "joint_ids": joints}),
+            "joint_vel": mdp2.Observation(mdp.joint_vel, inputs={"joint_vel": robot.joint_vel, "joint_ids": joints}),
+        },
+        "goal": {
+            "frame": mdp2.Observation(tracking.reference_frame, inputs={"motion_frame": reference["motion_frame"]}),
+        },
+        "context": {
+            "mass": mdp2.Observation(tracking.body_mass, inputs={"asset": robot, "body_ids": robot.bodies(".*")}),
+        },
+        "labels": {
+            "self_collisions": mdp2.Observation(
+                tracking.self_collision_events,
+                inputs={
+                    "force_matrix_w_history": self_collision.force_matrix_w_history,
+                    "body_ids": self_collision.bodies(".*"),
+                },
+                params={"threshold": 10.0},
+            ),
+        },
+        "actor_goal": {
+            "command": mdp2.Observation(
+                tracking.motion_command,
+                inputs={**reference, "clip_joint_vel": clip["clip_joint_vel"], "joint_ids": joints},
+            ),
+        },
+        "reference_action": {
+            "action": mdp2.Observation(
+                tracking.reference_action,
+                inputs={
+                    **reference,
+                    "default_joint_pos": robot.default_joint_pos,
+                    "joint_ids": joints,
+                    "joint_scale": mdp2.term_state("actions.joint_pos", "joint_scale"),
+                },
+            ),
+        },
+    }
 
 
 @configclass

@@ -25,6 +25,7 @@ import warp as wp
 from isaaclab_experimental import mdp2
 
 from isaaclab.utils.datasets import MotionLoader
+from isaaclab.utils.math import quat_apply
 from isaaclab.utils.string import resolve_matching_names_values
 
 ##
@@ -174,6 +175,7 @@ def _start_on_motion(
     kernel: wp.array(dtype=float),
     start: wp.array(dtype=float),
     frames: int,
+    from_start: bool,
     uniform_ratio: float,
     pose_range: wp.types.matrix(shape=(6, 2), dtype=wp.float32),
     velocity_range: wp.types.matrix(shape=(6, 2), dtype=wp.float32),
@@ -184,20 +186,23 @@ def _start_on_motion(
         return
     seed = rng[world]
 
-    # Draw a bin by its smoothed failure rate, then a frame in it, as MDP1's adaptive sampling.
-    bins = failures.shape[0]
-    uniform = uniform_ratio / float(bins)
-    total = float(0.0)
-    for b in range(bins):
-        total += _sampling_weight(failures, kernel, uniform, b)
-    draw = wp.randf(wp.rand_init(seed, 0)) * total
-    chosen = int(0)
-    cumulative = _sampling_weight(failures, kernel, uniform, 0)
-    while chosen < bins - 1 and cumulative <= draw:
-        chosen += 1
-        cumulative += _sampling_weight(failures, kernel, uniform, chosen)
-    fraction = (float(chosen) + wp.randf(wp.rand_init(seed, 1))) / float(bins)
-    frame = wp.min(int(fraction * float(frames - 1)), frames - 1)
+    # The first frame, as MDP1's "start" sampling of one clip; or a bin drawn by its smoothed failure rate, then a
+    # frame in it, as MDP1's adaptive sampling.
+    frame = int(0)
+    if not from_start:
+        bins = failures.shape[0]
+        uniform = uniform_ratio / float(bins)
+        total = float(0.0)
+        for b in range(bins):
+            total += _sampling_weight(failures, kernel, uniform, b)
+        draw = wp.randf(wp.rand_init(seed, 0)) * total
+        chosen = int(0)
+        cumulative = _sampling_weight(failures, kernel, uniform, 0)
+        while chosen < bins - 1 and cumulative <= draw:
+            chosen += 1
+            cumulative += _sampling_weight(failures, kernel, uniform, chosen)
+        fraction = (float(chosen) + wp.randf(wp.rand_init(seed, 1))) / float(bins)
+        frame = wp.min(int(fraction * float(frames - 1)), frames - 1)
     start[world] = float(frame)
 
     # The root of the frame, offset by uniform samples from the ranges; the root is the robot's first body.
@@ -263,8 +268,11 @@ def _reset_to_motion(
     joint_position_range,
     adaptive_uniform_ratio,
     adaptive_alpha,
+    sampling_mode="adaptive",
     **params,
 ):
+    if sampling_mode not in ("adaptive", "start"):
+        raise ValueError(f"Unknown motion sampling mode: {sampling_mode}.")
     # It runs every step, also without resets, so the failure rates blend every step, as in MDP1's command update.
     device, num_worlds = mask.device, mask.shape[0]
     wp.launch(
@@ -291,6 +299,7 @@ def _reset_to_motion(
             kernel,
             start,
             frames,
+            sampling_mode == "start",
             adaptive_uniform_ratio,
             _ranges(pose_range),
             _ranges(velocity_range),
@@ -318,8 +327,9 @@ reset_to_motion = mdp2.Term(
     random=True,
     init=_load_motion,
 )
-"""Start the reset worlds on a frame of the clip ``motion_file``, drawn by MDP1's adaptive sampling, with the root
-and joints offset by uniform samples from ``pose_range``, ``velocity_range``, and ``joint_position_range``.
+"""Start the reset worlds on a frame of the clip ``motion_file``, drawn by MDP1's adaptive sampling, or on its first
+frame with ``sampling_mode`` ``"start"``, with the root and joints offset by uniform samples from ``pose_range``,
+``velocity_range``, and ``joint_position_range``.
 
 The clip has ``frames`` frames of ``bodies`` bodies, at the control rate. Its ``bins`` bins of about a second each
 count the episodes that terminated in them, through the ``terminated`` and ``episode_steps`` inputs, and their failure
@@ -511,6 +521,51 @@ def _robot_body_ori_b(
 robot_body_ori_b = mdp2.Term(warp=_robot_body_ori_b, shape=("worlds", "body_ids", 3, 2))
 """Orientations of the tracked bodies in the robot anchor's frame, as the first two columns of their rotation
 matrices."""
+
+
+def _root_link_vel_w(asset, root_link_pose_w, root_com_vel_w, *, angular: bool):
+    # The root's center of mass offset is a binding of the model, so captured steps read its current value.
+    angular_velocity = root_com_vel_w[:, 3:]
+    if angular:
+        return angular_velocity
+    com_offset = quat_apply(root_link_pose_w[:, 3:7], asset.data.body_com_pos_b.torch[:, 0])
+    return root_com_vel_w[:, :3] - torch.cross(angular_velocity, com_offset, dim=-1)
+
+
+root_link_vel_w = mdp2.Term(torch=_root_link_vel_w, shape=("worlds", 3))
+"""Linear velocity of the root link's origin [m/s], or with ``angular`` its angular velocity [rad/s], in the world
+frame, as ``root_link_lin_vel_w`` and ``root_link_ang_vel_w``; ``asset`` is the articulation."""
+
+
+body_mass = mdp2.Term(
+    torch=lambda asset, body_ids: asset.data.body_mass.torch[:, body_ids.long()], shape=("worlds", "body_ids")
+)
+"""Masses of the ``body_ids`` bodies of the articulation ``asset`` [kg], after their randomization."""
+
+
+reference_frame = mdp2.Term(torch=lambda motion_frame: motion_frame[:, None], shape=("worlds", 1))
+"""The reference frame ``motion_frame``, as MDP1's ``motion_frame`` observation."""
+
+
+def _reference_action(motion_frame, clip_joint_pos, default_joint_pos, joint_ids, joint_scale):
+    joint_ids = joint_ids.long()
+    target = clip_joint_pos[motion_frame.long()][:, joint_ids]
+    return (target - default_joint_pos[:, joint_ids]) / joint_scale
+
+
+reference_action = mdp2.Term(torch=_reference_action, shape=("worlds", "joint_ids"))
+"""The joint positions of the reference frame as the actions of :data:`joint_position` that target them, with its
+``joint_scale`` state, as MDP1's ``motion_reference_action``."""
+
+
+def _self_collision_events(force_matrix_w_history, body_ids, threshold):
+    peak = force_matrix_w_history.norm(dim=-1).amax(dim=-1)[:, :, body_ids.long()].amax(dim=-1)
+    return (peak > threshold).float()
+
+
+self_collision_events = mdp2.Term(torch=_self_collision_events, shape=("worlds", "history"))
+"""Whether a filtered contact force exceeded ``threshold`` [N] on any of the bodies, per physics step of the history,
+as MDP1's ``self_collision_events``: the events that :data:`self_collision_cost` counts."""
 
 
 ##
