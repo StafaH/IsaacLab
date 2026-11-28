@@ -68,7 +68,9 @@ def test_mdp2_environment_resets_and_steps(task_name):
             obs, reward, terminated, truncated, _ = env.step(actions)
             counts.append(sim.get_physics_step_count())
             times.append(sim.backend_manager.get_simulation_time())
-        assert all(torch.isfinite(value).all() for value in [*obs.values(), reward])
+        # Groups that are not concatenated are dicts of terms; images are integers, and finite.
+        values = [term for group in obs.values() for term in (group.values() if isinstance(group, dict) else [group])]
+        assert all(torch.isfinite(value).all() for value in [*values, reward])
         # The eager, capturing, and replayed steps count their physics steps and advance the time once each, also
         # where the physics runs between the graphs.
         steps = [after - before for before, after in zip(counts, counts[1:])]

@@ -32,6 +32,8 @@ from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sensors import CameraCfg
 from isaaclab.utils import configclass, replace
 
+from isaaclab_tasks.utils import PresetCfg
+
 from isaaclab_assets.robots.franka import FRANKA_PANDA_HIGH_PD_CFG
 
 from . import mdp
@@ -281,10 +283,20 @@ class PickPlacePhysicsCfg(NewtonCfg):
 
 
 @configclass
+class PickPlacePhysicsPresetCfg(PresetCfg):
+    """Newton physics presets of the task."""
+
+    newton_mjwarp: NewtonCfg = PickPlacePhysicsCfg()
+    default: NewtonCfg = newton_mjwarp
+
+
+@configclass
 class PickPlaceEnvCfg(MDP2RLEnvCfg):
     """Configuration of the pick-and-place environment. Control at 15 Hz, as for DROID."""
 
-    sim: sim_utils.SimulationCfg = sim_utils.SimulationCfg(dt=1 / 120, render_interval=8, physics=PickPlacePhysicsCfg())
+    sim: sim_utils.SimulationCfg = sim_utils.SimulationCfg(
+        dt=1 / 120, render_interval=8, physics=PickPlacePhysicsPresetCfg()
+    )
     scene: PickPlaceSceneCfg = PickPlaceSceneCfg(num_envs=4, env_spacing=3.0)
     task: mdp2.TaskCfg = mdp2.compose(SCENE, EMBODIMENT, TASK)
     decimation: int = 8

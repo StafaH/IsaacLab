@@ -20,6 +20,7 @@ def test_episodes_follow_the_droid_contract_and_the_budget():
     """The policy sees DROID's observations and actions, success ends an episode once the cube was lifted and then
     placed, and the episode budget records each episode and stops the worlds once it is spent."""
     cfg = PickPlaceEnvCfg()
+    cfg.sim.physics = cfg.sim.physics.newton_mjwarp
     cfg.sim.device = "cuda:0"
     cfg.scene.num_envs = NUM_ENVS
     cfg.seed = 0
