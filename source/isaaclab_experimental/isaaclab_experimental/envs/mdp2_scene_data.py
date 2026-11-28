@@ -46,7 +46,8 @@ class InteractiveSceneData:
     ``net_normal_forces_w_history`` (``wp.vec3f``, most recent first), and the air and contact times
     ``current_air_time``, ``last_air_time``, ``current_contact_time``, and ``last_contact_time``, per world and body.
     Sensors with filter objects also provide ``normal_force_matrix_w`` (``wp.vec3f``) [N] per world, body, and
-    filter.
+    filter, and the history of the total forces against them, ``force_matrix_w_history`` (``wp.vec3f``, most recent
+    first) [N] per world, history step, body, and filter.
 
     Joint wrench sensors provide ``force`` [N] and ``torque`` [N·m] as ``wp.vec3f`` per world and body, in the
     incoming joint frame.
@@ -199,6 +200,7 @@ class InteractiveSceneData:
                 "net_forces_w_history": data.net_forces_w_history,
                 "net_normal_forces_w_history": data.net_normal_forces_w_history,
                 "normal_force_matrix_w": data.normal_force_matrix_w,
+                "force_matrix_w_history": data.force_matrix_w_history,
             }
             times = {
                 "current_air_time": data.current_air_time,
@@ -211,6 +213,7 @@ class InteractiveSceneData:
                 "net_forces_w_history": FieldSchema(("history", "bodies"), wp.vec3f),
                 "net_normal_forces_w_history": FieldSchema(("history", "bodies"), wp.vec3f),
                 "normal_force_matrix_w": FieldSchema(("bodies", "filters"), wp.vec3f),
+                "force_matrix_w_history": FieldSchema(("history", "bodies", "filters"), wp.vec3f),
                 **dict.fromkeys(times, FieldSchema(("bodies",))),
             }
 
