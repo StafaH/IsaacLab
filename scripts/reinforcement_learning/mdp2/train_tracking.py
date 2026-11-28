@@ -63,6 +63,12 @@ parser.add_argument("--optimizer", default="adam", choices=["adam", "muon"])
 parser.add_argument("--value_norm", action=argparse.BooleanOptionalAction, default=True)
 parser.add_argument("--graph_update", action=argparse.BooleanOptionalAction, default=True)
 parser.add_argument("--profile", action="store_true")
+parser.add_argument("--no_self_collision", action="store_true", help="Train without self-collisions")
+parser.add_argument("--solver_iterations", type=int, default=None, help="MuJoCo Warp solver iterations")
+parser.add_argument("--ls_iterations", type=int, default=None, help="MuJoCo Warp line search iterations")
+parser.add_argument("--nconmax", type=int, default=None, help="MuJoCo Warp contacts per world")
+parser.add_argument("--njmax", type=int, default=None, help="MuJoCo Warp constraints per world")
+parser.add_argument("--physics_off", action="store_true", help="Profile only: the physics step is a no-op")
 parser.add_argument(
     "--budget", type=float, default=None, help="Samples to train for, in millions, instead of --iterations"
 )
@@ -92,6 +98,15 @@ def make_env(num_envs, evaluation=False, camera=False, pushes=None):
 
     cfg = resolve_presets(load_cfg_from_registry(TASK, "env_cfg_entry_point"), selected=("newton_mjwarp",))
     cfg.sim.device, cfg.scene.num_envs, cfg.seed = DEVICE, num_envs, args.seed
+    if args.no_self_collision:
+        for props in cfg.scene.robot.spawn.articulation_props:
+            for name in ("enabled_self_collisions", "self_collision_enabled"):
+                if hasattr(props, name):
+                    setattr(props, name, False)
+    solver = cfg.sim.physics.solver_cfg
+    for name in ("solver_iterations", "ls_iterations", "nconmax", "njmax"):
+        if getattr(args, name) is not None:
+            setattr(solver, name.replace("solver_", ""), getattr(args, name))
     make_task = g1_task if args.robot == "g1" else humanoid_task
     task = make_task(args.motion, adaptive=args.adaptive)
     if evaluation:
@@ -99,7 +114,7 @@ def make_env(num_envs, evaluation=False, camera=False, pushes=None):
         task.events["reset_to_motion"].params["noise"] = 0.0
     if args.action_scale is not None:
         task.actions["joint_pos"].scale = args.action_scale
-    if args.lost_distance is not None:
+    if args.lost_distance is not None and not evaluation:
         task.terminations["tracking_lost"].params["threshold"] = args.lost_distance**2
     # Pushes in no world, in the second half of the worlds, or in every world.
     pushes = args.pushes if pushes is None else pushes
@@ -187,6 +202,8 @@ torch.manual_seed(args.seed)
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 env = make_env(args.num_envs)
+if args.physics_off:
+    env.sim.step = lambda render=False: None
 obs = env.reset()[0]["policy"]
 num_envs, obs_dim, action_dim = obs.shape[0], obs.shape[1], env.single_action_space.shape[0]
 agent = Agent(obs_dim, action_dim).to(DEVICE)
@@ -430,6 +447,27 @@ if args.profile:
             torch.cuda.synchronize()
             spent[name] += (time.perf_counter() - begin) / 20
     print(f"PROFILE rollout {1e3 * spent['rollout']:.1f} ms update {1e3 * spent['update']:.1f} ms per iteration")
+    # One control step split into the policy's action and the environment step.
+    with torch.no_grad():
+        fixed = torch.zeros(num_envs, action_dim, device=DEVICE)
+        parts = {"act": 0.0, "env": 0.0}
+        for _ in range(50):
+            wp.synchronize()
+            torch.cuda.synchronize()
+            begin = time.perf_counter()
+            agent.update_normalizer(obs)
+            normalized = agent.normalize(obs)
+            mean, value = agent.actor(normalized), agent.value(normalized)
+            action = mean + agent.log_std.exp() * torch.randn_like(mean)
+            buffer["obs"][0], buffer["actions"][0], buffer["values"][0] = obs, action, value
+            torch.cuda.synchronize()
+            middle = time.perf_counter()
+            env.step(fixed)
+            wp.synchronize()
+            torch.cuda.synchronize()
+            parts["act"] += (middle - begin) / 50
+            parts["env"] += (time.perf_counter() - middle) / 50
+    print(f"PROFILE_STEP act {1e3 * parts['act']:.2f} ms env {1e3 * parts['env']:.2f} ms per control step")
 samples = args.iterations * batch
 print(f"TRAIN {train_time:.2f} s for {args.iterations} iterations, {samples / train_time / 1e6:.2f} M steps/s")
 env.close()
