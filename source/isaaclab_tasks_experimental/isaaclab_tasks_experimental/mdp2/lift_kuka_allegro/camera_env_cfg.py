@@ -10,8 +10,11 @@ from isaaclab_experimental import mdp2
 from isaaclab_experimental.envs.mdp2_env_cfg import ResetStep
 from isaaclab_experimental.mdp2 import mdp
 
+import isaaclab.sim as sim_utils
+from isaaclab.assets import AssetBaseCfg
 from isaaclab.sensors import CameraCfg
 from isaaclab.utils import configclass, replace
+from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 
 from isaaclab_tasks.core.lift.config.kuka_allegro.camera_cfg import BASE_CAMERA_CFG
 from isaaclab_tasks.utils.presets import MultiBackendRendererCfg
@@ -26,6 +29,15 @@ class KukaAllegroLiftCameraSceneCfg(KukaAllegroLiftSceneCfg):
     """The lift scene with MDP1's base camera. Its renderer is a preset as in MDP1: Newton's Warp renderer by
     default, ``newton_optix`` for OptiX."""
 
+    # MDP1's textured sky, which Newton's renderer replaces by its default light, as for MDP1's camera lift: it reads
+    # an untextured dome's intensity as radiance, and the lift's dome of 750 would saturate the image.
+    sky_light: AssetBaseCfg = AssetBaseCfg(
+        prim_path="/World/skyLight",
+        spawn=sim_utils.DomeLightCfg(
+            intensity=750.0,
+            texture_file=f"{ISAAC_NUCLEUS_DIR}/Materials/Textures/Skies/PolyHaven/kloofendal_43d_clear_puresky_4k.hdr",
+        ),
+    )
     base_camera: CameraCfg = replace(
         BASE_CAMERA_CFG, data_types=["rgb"], width=64, height=64, renderer_cfg=MultiBackendRendererCfg()
     )
