@@ -13,7 +13,7 @@ The scene, robot, physics, clip, and agent are the MDP1 task's own configs.
 
 import numpy as np
 from isaaclab_experimental import mdp2
-from isaaclab_experimental.envs import MDP2RLEnvCfg
+from isaaclab_experimental.envs import MDP2RLEnv, MDP2RLEnvCfg
 from isaaclab_experimental.mdp2 import mdp
 from isaaclab_newton.physics import NewtonCfg
 
@@ -54,12 +54,27 @@ anchor_pos = {"env_origins": scene.env_origins, "clip_body_pos": clip["clip_body
 anchor_ori = {"clip_body_quat": clip["clip_body_quat"], "anchor_ids": anchor}
 
 
-def motion_tracking_task(motion_file: str = MOTION.motion_file) -> mdp2.TaskCfg:
-    """Return the MDP that tracks the clip ``motion_file``, which it opens for its numbers of frames and bodies."""
-    with np.load(retrieve_file_path(motion_file), allow_pickle=False) as data:
-        frames, bodies = data["body_pos_w"].shape[:2]
+def clip_params(motion_file: str) -> dict:
+    """Return the params of :data:`~.mdp.reset_to_motion` that depend on the clip ``motion_file``, or on the clips of
+    the directory ``motion_file``, which it opens for their numbers of frames and bodies."""
+    files = tracking.motion_files(motion_file)
+    frames = 0
+    for file in files:
+        with np.load(retrieve_file_path(file), allow_pickle=False) as data:
+            frames += data["body_pos_w"].shape[0]
+            bodies = data["body_pos_w"].shape[1]
     step_dt = MDP1_CFG.sim.dt * MDP1_CFG.decimation
-    frame_progress = {"start": clip["start"], "steps": mdp2.term_state("quantities.episode_steps", "steps")}
+    bins = int(frames // (1.0 / step_dt)) + 1
+    return {"motion_file": motion_file, "frames": frames, "bodies": bodies, "clips": len(files), "bins": bins}
+
+
+def motion_tracking_task(motion_file: str = MOTION.motion_file) -> mdp2.TaskCfg:
+    """Return the MDP that tracks the clip ``motion_file``, or the clips of the directory ``motion_file``."""
+    frame_progress = {
+        "start": clip["start"],
+        "steps": mdp2.term_state("quantities.episode_steps", "steps"),
+        "clip_end": clip["clip_end"],
+    }
 
     task = mdp2.TaskCfg(
         actions={
@@ -72,12 +87,8 @@ def motion_tracking_task(motion_file: str = MOTION.motion_file) -> mdp2.TaskCfg:
         },
         quantities={
             "episode_steps": mdp2.Quantity(tracking.episode_steps),
-            "motion_frame": mdp2.Quantity(
-                tracking.motion_frame, inputs=frame_progress, params={"ahead": 0, "frames": frames}
-            ),
-            "next_motion_frame": mdp2.Quantity(
-                tracking.motion_frame, inputs=frame_progress, params={"ahead": 1, "frames": frames}
-            ),
+            "motion_frame": mdp2.Quantity(tracking.motion_frame, inputs=frame_progress, params={"ahead": 0}),
+            "next_motion_frame": mdp2.Quantity(tracking.motion_frame, inputs=frame_progress, params={"ahead": 1}),
         },
         observations={
             "policy": {
@@ -242,8 +253,7 @@ def motion_tracking_task(motion_file: str = MOTION.motion_file) -> mdp2.TaskCfg:
             "time_out": mdp2.TimeLimit(episode_length_s=MDP1_CFG.episode_length_s),
             "motion_end": mdp2.Termination(
                 tracking.motion_end,
-                inputs={"motion_frame": mdp2.quantities.motion_frame},
-                params={"frames": frames},
+                inputs={"motion_frame": mdp2.quantities.motion_frame, "clip_end": clip["clip_end"]},
                 time_out=True,
             ),
             "anchor_pos": mdp2.Termination(
@@ -304,10 +314,7 @@ def motion_tracking_task(motion_file: str = MOTION.motion_file) -> mdp2.TaskCfg:
                 },
                 outputs={"joint_pos": robot.joint_pos, "joint_vel": robot.joint_vel, **root_state},
                 params={
-                    "motion_file": motion_file,
-                    "frames": frames,
-                    "bodies": bodies,
-                    "bins": int(frames // (1.0 / step_dt)) + 1,
+                    **clip_params(motion_file),
                     "pose_range": MOTION.pose_range,
                     "velocity_range": MOTION.velocity_range,
                     "joint_position_range": MOTION.joint_position_range,
@@ -393,9 +400,19 @@ class G1MotionTrackingEnvCfg(MDP2RLEnvCfg):
 
     sim: sim_utils.SimulationCfg = replace(MDP1_CFG.sim, physics=G1MotionTrackingPhysicsCfg())
     scene: G1SceneCfg = G1SceneCfg(num_envs=4096, env_spacing=2.5)
+    motion_file: str = MOTION.motion_file
+    """The clip, or a directory of clips, to track; :func:`make_env` applies it when it is overridden."""
     task: mdp2.TaskCfg | None = None  # Built on creation, from the clip
     decimation: int = MDP1_CFG.decimation
 
     def __post_init__(self):
         if self.task is None:
-            self.task = motion_tracking_task()
+            self.task = motion_tracking_task(self.motion_file)
+
+
+def make_env(cfg: G1MotionTrackingEnvCfg, **kwargs) -> MDP2RLEnv:
+    """Create the environment, on the clips of ``cfg.motion_file`` when it was overridden after the task was built."""
+    params = cfg.task.events["reset_to_motion"].params
+    if params["motion_file"] != cfg.motion_file:
+        params.update(clip_params(cfg.motion_file))
+    return MDP2RLEnv(cfg, **kwargs)

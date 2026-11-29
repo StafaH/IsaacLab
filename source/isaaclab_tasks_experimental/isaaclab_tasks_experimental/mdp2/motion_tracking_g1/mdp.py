@@ -8,10 +8,11 @@
 
 """Terms of the MDP2 motion tracking task, the counterparts of MDP1's motion command and its terms.
 
-MDP1's ``MotionCommand`` becomes the state of the reset event :data:`reset_to_motion`: the clip, loaded once by its
-``init`` in the robot's joint and body order, the frame each world started on, and the failure counts of the adaptive
-sampling. The frame a world tracks is the quantity :data:`motion_frame`, ``start`` plus the steps of the episode, as
-MDP1 advances its time step once per step; observations read the frame after it, as MDP1 observes after advancing.
+MDP1's ``MotionCommand`` becomes the state of the reset event :data:`reset_to_motion`: the clips, loaded once by its
+``init`` in the robot's joint and body order and concatenated, the exclusive end of each frame's clip, the frame each
+world started on, and the failure counts of the adaptive sampling. The frame a world tracks is the quantity
+:data:`motion_frame`, ``start`` plus the steps of the episode within its clip, as MDP1 advances its time step once per
+step; observations read the frame after it, as MDP1 observes after advancing.
 
 Clip bodies are indexed by robot body, so the body subsets of the robot select both.
 """
@@ -19,6 +20,7 @@ Clip bodies are indexed by robot body, so the body subsets of the robot select b
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import torch
 import warp as wp
@@ -104,25 +106,42 @@ def _relative_body_pos(
 ##
 
 
+CLIP_STATE = {
+    "joint_pos": "clip_joint_pos",
+    "joint_vel": "clip_joint_vel",
+    "body_pos_w": "clip_body_pos",
+    "body_quat_w": "clip_body_quat",
+    "body_lin_vel_w": "clip_body_lin_vel",
+    "body_ang_vel_w": "clip_body_ang_vel",
+}
+"""The reset event's clip state of each motion array."""
+
+
+def motion_files(motion_file: str) -> list[str]:
+    """The clip ``motion_file``, or the clips of the directory ``motion_file`` in MDP1's order."""
+    path = Path(motion_file)
+    return [str(file) for file in sorted(path.rglob("*.npz"))] if path.is_dir() else [motion_file]
+
+
 def _load_motion(ctx, *, motion_file: str, frames: int, adaptive_kernel_size: int, adaptive_lambda: float, **params):
-    """Load the clip in the robot's joint and body order, and the sampling kernel."""
+    """Load the clips in the robot's joint and body order, concatenated, their ends, and the sampling kernel."""
     robot = ctx.entity("joint_pos")
     device = ctx.state["start"].device
-    motion = MotionLoader(motion_file, body_names=robot.body_names, joint_names=robot.joint_names, device=str(device))
-    if not math.isclose(motion.fps * ctx.step_dt, 1.0, rel_tol=1e-5):
-        raise ValueError("Motion FPS must match the policy rate; resample the reference before training.")
-    if motion.time_step_total != frames:
-        raise ValueError(f"The clip has {motion.time_step_total} frames, not the {frames} of the event's params.")
-    clip = {
-        "clip_joint_pos": motion.joint_pos,
-        "clip_joint_vel": motion.joint_vel,
-        "clip_body_pos": motion.body_pos_w,
-        "clip_body_quat": motion.body_quat_w,
-        "clip_body_lin_vel": motion.body_lin_vel_w,
-        "clip_body_ang_vel": motion.body_ang_vel_w,
-    }
-    for name, values in clip.items():
-        ctx.state[name].copy_(values)
+    clips, lengths = {name: [] for name in CLIP_STATE}, []
+    for file in motion_files(motion_file):
+        motion = MotionLoader(file, body_names=robot.body_names, joint_names=robot.joint_names, device=str(device))
+        if not math.isclose(motion.fps * ctx.step_dt, 1.0, rel_tol=1e-5):
+            raise ValueError("Motion FPS must match the policy rate; resample the reference before training.")
+        for name, values in clips.items():
+            values.append(getattr(motion, name))
+        lengths.append(motion.time_step_total)
+    if sum(lengths) != frames:
+        raise ValueError(f"The clips have {sum(lengths)} frames, not the {frames} of the event's params.")
+    for name, values in clips.items():
+        ctx.state[CLIP_STATE[name]].copy_(torch.cat(values))
+    ends = torch.tensor(lengths, device=device).cumsum(0)
+    ctx.state["clip_starts"].copy_(ends - torch.tensor(lengths, device=device))
+    ctx.state["clip_end"].copy_(torch.repeat_interleave(ends, torch.tensor(lengths, device=device)))
     kernel = torch.tensor([adaptive_lambda**i for i in range(adaptive_kernel_size)], device=device)
     ctx.state["kernel"].copy_(kernel / kernel.sum())
 
@@ -133,13 +152,15 @@ def _credit_failures(
     terminated: wp.array(dtype=wp.bool),
     episode_steps: wp.array(dtype=float),
     start: wp.array(dtype=float),
+    clip_end: wp.array(dtype=float),
     frames: int,
     step_failures: wp.array(dtype=float),
 ):
     world = wp.tid()
     if mask[world] and terminated[world]:
         # The frame that the episode failed on: MDP1's time step before it resamples.
-        frame = wp.min(int(start[world]) + int(episode_steps[world]), frames - 1)
+        first = int(start[world])
+        frame = wp.min(first + int(episode_steps[world]), int(clip_end[first]) - 1)
         bins = step_failures.shape[0]
         failed = wp.clamp(frame * bins // frames, 0, bins - 1)
         wp.atomic_add(step_failures, failed, 1.0)
@@ -153,6 +174,14 @@ def _sampling_weight(failures: wp.array(dtype=float), kernel: wp.array(dtype=flo
     for k in range(kernel.shape[0]):
         weight += kernel[k] * (failures[wp.min(b + k, bins - 1)] + uniform)
     return weight
+
+
+@wp.kernel
+def _bin_weights(
+    failures: wp.array(dtype=float), kernel: wp.array(dtype=float), uniform: float, weights: wp.array(dtype=float)
+):
+    b = wp.tid()
+    weights[b] = _sampling_weight(failures, kernel, uniform, b)
 
 
 @wp.kernel
@@ -171,12 +200,11 @@ def _start_on_motion(
     clip_body_quat: wp.array3d(dtype=float),
     clip_body_lin_vel: wp.array3d(dtype=float),
     clip_body_ang_vel: wp.array3d(dtype=float),
-    failures: wp.array(dtype=float),
-    kernel: wp.array(dtype=float),
+    clip_starts: wp.array(dtype=float),
+    cumulative_weights: wp.array(dtype=float),
     start: wp.array(dtype=float),
     frames: int,
     from_start: bool,
-    uniform_ratio: float,
     pose_range: wp.types.matrix(shape=(6, 2), dtype=wp.float32),
     velocity_range: wp.types.matrix(shape=(6, 2), dtype=wp.float32),
     joint_position_range: wp.vec2f,
@@ -186,21 +214,21 @@ def _start_on_motion(
         return
     seed = rng[world]
 
-    # The first frame, as MDP1's "start" sampling of one clip; or a bin drawn by its smoothed failure rate, then a
-    # frame in it, as MDP1's adaptive sampling.
-    frame = int(0)
+    # The first frame of a clip, as MDP1's "start" sampling; or a bin of the concatenated clips drawn by its smoothed
+    # failure rate, then a frame in it, as MDP1's adaptive sampling: the first bin whose cumulative weight passes the
+    # draw.
+    frame = int(clip_starts[world % clip_starts.shape[0]])
     if not from_start:
-        bins = failures.shape[0]
-        uniform = uniform_ratio / float(bins)
-        total = float(0.0)
-        for b in range(bins):
-            total += _sampling_weight(failures, kernel, uniform, b)
-        draw = wp.randf(wp.rand_init(seed, 0)) * total
-        chosen = int(0)
-        cumulative = _sampling_weight(failures, kernel, uniform, 0)
-        while chosen < bins - 1 and cumulative <= draw:
-            chosen += 1
-            cumulative += _sampling_weight(failures, kernel, uniform, chosen)
+        bins = cumulative_weights.shape[0]
+        draw = wp.randf(wp.rand_init(seed, 0)) * cumulative_weights[bins - 1]
+        low, high = int(0), bins - 1
+        while low < high:
+            middle = (low + high) // 2
+            if cumulative_weights[middle] <= draw:
+                low = middle + 1
+            else:
+                high = middle
+        chosen = low
         fraction = (float(chosen) + wp.randf(wp.rand_init(seed, 1))) / float(bins)
         frame = wp.min(int(fraction * float(frames - 1)), frames - 1)
     start[world] = float(frame)
@@ -260,6 +288,9 @@ def _reset_to_motion(
     failures,
     step_failures,
     kernel,
+    clip_starts,
+    clip_end,
+    cumulative_weights,
     start,
     *,
     frames,
@@ -278,9 +309,17 @@ def _reset_to_motion(
     wp.launch(
         _credit_failures,
         dim=num_worlds,
-        inputs=[mask, terminated, episode_steps, start, frames, step_failures],
+        inputs=[mask, terminated, episode_steps, start, clip_end, frames, step_failures],
         device=device,
     )
+    bins = failures.shape[0]
+    wp.launch(
+        _bin_weights,
+        dim=bins,
+        inputs=[failures, kernel, adaptive_uniform_ratio / float(bins), cumulative_weights],
+        device=device,
+    )
+    wp.utils.array_scan(cumulative_weights, cumulative_weights, inclusive=True)
     clip = [clip_joint_pos, clip_joint_vel, clip_body_pos, clip_body_quat, clip_body_lin_vel, clip_body_ang_vel]
     wp.launch(
         _start_on_motion,
@@ -295,12 +334,11 @@ def _reset_to_motion(
             env_origins,
             soft_joint_pos_limits,
             *clip,
-            failures,
-            kernel,
+            clip_starts,
+            cumulative_weights,
             start,
             frames,
             sampling_mode == "start",
-            adaptive_uniform_ratio,
             _ranges(pose_range),
             _ranges(velocity_range),
             wp.vec2f(*joint_position_range),
@@ -322,16 +360,20 @@ reset_to_motion = mdp2.Term(
         "failures": mdp2.State(("bins",)),
         "step_failures": mdp2.State(("bins",)),
         "kernel": mdp2.State(("adaptive_kernel_size",)),
+        "clip_starts": mdp2.State(("clips",)),
+        "clip_end": mdp2.State(("frames",)),
+        "cumulative_weights": mdp2.State(("bins",)),
         "start": mdp2.State(persistent=True),
     },
     random=True,
     init=_load_motion,
 )
-"""Start the reset worlds on a frame of the clip ``motion_file``, drawn by MDP1's adaptive sampling, or on its first
-frame with ``sampling_mode`` ``"start"``, with the root and joints offset by uniform samples from ``pose_range``,
+"""Start the reset worlds on a frame of the clip ``motion_file``, or of the ``clips`` clips of the directory
+``motion_file`` concatenated, drawn by MDP1's adaptive sampling, or on the first frame of a clip with ``sampling_mode``
+``"start"``, with the root and joints offset by uniform samples from ``pose_range``,
 ``velocity_range``, and ``joint_position_range``.
 
-The clip has ``frames`` frames of ``bodies`` bodies, at the control rate. Its ``bins`` bins of about a second each
+The clips have ``frames`` frames of ``bodies`` bodies, at the control rate. Their ``bins`` bins of about a second each
 count the episodes that terminated in them, through the ``terminated`` and ``episode_steps`` inputs, and their failure
 rates blend in by ``adaptive_alpha`` every step. A bin is drawn by its rate plus ``adaptive_uniform_ratio / bins``,
 smoothed over the ``adaptive_kernel_size`` bins after it with weights ``adaptive_lambda ** k``.
@@ -346,6 +388,7 @@ clip_names = {
         "clip_body_quat",
         "clip_body_lin_vel",
         "clip_body_ang_vel",
+        "clip_end",
         "start",
     )
 }
@@ -370,13 +413,14 @@ which MDP1's motion command does not see. The reset event reads it as the length
 
 @wp.func
 def _motion_frame(
-    world: int, start: wp.array(dtype=float), steps: wp.array(dtype=float), ahead: int, frames: int
+    world: int, start: wp.array(dtype=float), steps: wp.array(dtype=float), clip_end: wp.array(dtype=float), ahead: int
 ) -> float:
-    return float(wp.min(int(start[world]) + int(steps[world]) + ahead, frames - 1))
+    first = int(start[world])
+    return float(wp.min(first + int(steps[world]) + ahead, int(clip_end[first]) - 1))
 
 
 motion_frame = mdp2.Term(warp=_motion_frame)
-"""The frame ``ahead`` steps after the one the episode reached, on the clip of ``frames`` frames, from the ``steps``
+"""The frame ``ahead`` steps after the one the episode reached, within the clip it started on, from the ``steps``
 state of :data:`episode_steps`.
 
 With ``ahead`` 0, it is MDP1's ``time_steps`` as the terminations and rewards see it; with 1, as the observations
@@ -715,12 +759,13 @@ MDP1's ``self_collision_cost``."""
 
 
 @wp.func
-def _motion_end(world: int, motion_frame: wp.array(dtype=float), frames: int) -> bool:
-    return int(motion_frame[world]) >= frames - 1
+def _motion_end(world: int, motion_frame: wp.array(dtype=float), clip_end: wp.array(dtype=float)) -> bool:
+    frame = int(motion_frame[world])
+    return frame >= int(clip_end[frame]) - 1
 
 
 motion_end = mdp2.Term(warp=_motion_end)
-"""Whether the world reached the last frame of the clip."""
+"""Whether the world reached the last frame of its clip."""
 
 
 @wp.func

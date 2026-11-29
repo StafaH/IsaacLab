@@ -123,7 +123,7 @@ class MotionTrackingTask(MDP1MotionTrackingTask):
             raise ValueError("Motion tracking rewards must share their tracked bodies and anchor.")
         tracked = subset(bodies.pop())
         self.last_frame = task.events[event].params["frames"] - 1
-        self.clip_ends = torch.tensor([self.last_frame + 1], device=device)
+        self.clip_ends = clip("clip_end").long().unique()
         self.ref_joint_pos = clip("clip_joint_pos")
         self.ref_joint_vel = clip("clip_joint_vel")
         self.ref_body_pos = clip("clip_body_pos")[:, tracked]

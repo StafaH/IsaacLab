@@ -11,7 +11,7 @@ from . import agents
 
 gym.register(
     id="Isaac-Motion-Tracking-G1-MDP2",
-    entry_point="isaaclab_experimental.envs:MDP2RLEnv",
+    entry_point=f"{__name__}.env_cfg:make_env",
     disable_env_checker=True,
     kwargs={
         "env_cfg_entry_point": f"{__name__}.env_cfg:G1MotionTrackingEnvCfg",
