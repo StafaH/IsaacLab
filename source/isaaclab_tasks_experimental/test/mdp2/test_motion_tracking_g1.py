@@ -215,3 +215,29 @@ def test_supermimic_trains_with_cuda_graphs(motion_file: str):
         assert runner.alg.num_learner_updates > 0
     finally:
         env.close()
+
+
+def test_failures_late_in_a_long_reference_count_in_their_bin():
+    """MDP1 credits a failure at frame ``f`` of ``F`` frames to bin ``f * B // F``; ``f * B`` exceeds 32 bits for the
+    441,140 frames and 8,823 bins of LAFAN1's 40 clips."""
+    import warp as wp
+    from isaaclab_tasks_experimental.mdp2.motion_tracking_g1.mdp import _credit_failures
+
+    frames, bins, frame = 441_140, 8_823, 400_000
+    step_failures = wp.zeros(bins, dtype=float, device="cuda:0")
+    one = wp.array([True], dtype=wp.bool, device="cuda:0")
+    wp.launch(
+        _credit_failures,
+        dim=1,
+        inputs=[
+            one,
+            one,
+            wp.array([10.0], dtype=float, device="cuda:0"),
+            wp.array([float(frame - 10)], dtype=float, device="cuda:0"),
+            wp.full(frames, float(frames), dtype=float, device="cuda:0"),
+            frames,
+            step_failures,
+        ],
+        device="cuda:0",
+    )
+    assert step_failures.numpy().nonzero()[0].tolist() == [frame * bins // frames]

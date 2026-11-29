@@ -162,7 +162,8 @@ def _credit_failures(
         first = int(start[world])
         frame = wp.min(first + int(episode_steps[world]), int(clip_end[first]) - 1)
         bins = step_failures.shape[0]
-        failed = wp.clamp(frame * bins // frames, 0, bins - 1)
+        # In 64 bits, as MDP1: frames x bins overflows 32 bits for a long reference such as LAFAN1's 40 clips.
+        failed = wp.clamp(int(wp.int64(frame) * wp.int64(bins) // wp.int64(frames)), 0, bins - 1)
         wp.atomic_add(step_failures, failed, 1.0)
 
 
