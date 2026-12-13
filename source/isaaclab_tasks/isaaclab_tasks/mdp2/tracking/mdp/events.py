@@ -292,9 +292,13 @@ def _load_csv_motions(
         count = min(ctx.num_worlds, frames - first)
         ctx.outputs["joint_pos"][:count] = joint_pos[first : first + count]
         ctx.outputs["root_link_pose_w"][:count] = root_pose[first : first + count]
-        ctx.scene_data.commit(worlds, frozenset())
+        ctx.scene_data.commit(worlds, (ctx.selectors["joint_pos"], ctx.selectors["root_link_pose_w"]))
         positions = ctx.inputs["body_link_pose_w"][:count, :, :3]
         ctx.state["clip_body_pos"][first : first + count] = positions
+
+    # A stale scene pose corrupts every tracking target. Check once at load time, before adjusting clearance.
+    if not torch.allclose(ctx.state["clip_body_pos"][:, 0], root_pose[:, :3], atol=1e-4, rtol=0):
+        raise RuntimeError("Forward kinematics did not reproduce the motion clip root positions.")
 
     # Retargeted frames can put bodies in the ground, where a robot cannot start: lift those frames onto it.
     if ground_clearance is not None:
