@@ -1,0 +1,1406 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Train the G1 to climb boxes with worlds that track a clip and worlds that reach a goal, in one simulation.
+
+A task is a clip on boxes of one height and a goal on it: ``up`` is to stand on the box from the first frame of the
+clip, ``down`` to stand where the clip ends from its last frame on the box. A reference world starts on a frame of a
+clip and tracks it. A goal world starts on a frame before the goal of a task and is rewarded once, at the end of its
+episode, if the robot stands at the goal. ``--eval_envs`` worlds evaluate: each keeps one task and one start, acts
+without exploration noise, and gives no data to the learner. Their starts are the rungs of a ladder: the first frame
+of the task, and frames a quarter, a half, and three quarters of the way to the goal.
+
+``--share`` is the share of the training worlds that track a clip. ``--schedule`` changes it while training.
+"""
+
+import argparse
+import json
+import math
+import os
+import re
+import time
+
+import gymnasium as gym
+import numpy as np
+import torch
+import warp as wp
+from hybrid_ppo import HybridPPO
+from isaaclab_experimental import mdp2
+from ppo import Agent
+
+import isaaclab_tasks  # noqa: F401
+from isaaclab_tasks.mdp2.parkour.config.g1.g1_env_cfg import (
+    CLIPS,
+    EFFORT,
+    MOTIONS_DIR,
+    ROBOT_USD,
+    STIFFNESS,
+    TILE_SIZE,
+    g1_task,
+    g1_terrain,
+)
+from isaaclab_tasks.mdp2.parkour.parkour_env_cfg import UNSAFE
+from isaaclab_tasks.utils import load_cfg_from_registry
+from isaaclab_tasks.utils.hydra import resolve_presets
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--clips", default="26", help="Numbers of the clips, as 0,6,26, or all")
+parser.add_argument("--levels", default="0.8,0.9,1.0,1.1,1.2")
+parser.add_argument("--goals", default="up", help="Goals of the tasks: up, down, updown (the whole clip), as up,down")
+parser.add_argument("--courses", default="", help="Numbers of the course clips, as 40,41, from make_courses.py")
+parser.add_argument("--segment", type=float, default=4.0, help="Time for each waypoint of a course [s]")
+parser.add_argument(
+    "--randomize",
+    nargs="?",
+    const="friction,torso_com,push",
+    default="",
+    help="Randomize these, comma separated, of friction, torso_com and push; all three when given alone",
+)
+parser.add_argument(
+    "--actor", default="full", choices=["full", "lean", "history", "deployable"], help="What the policy observes"
+)
+parser.add_argument(
+    "--root_height",
+    default="terrain",
+    choices=["world", "terrain"],
+    help="Root height over the ground plane or over the surface under it",
+)
+parser.add_argument(
+    "--course_credit", default="waypoints", choices=["waypoints", "success"], help="What a course's worlds follow"
+)
+parser.add_argument("--num_envs", type=int, default=4096, help="Training worlds")
+parser.add_argument("--triangle_pairs", type=int, default=None, help="Contact triangle pairs; raise for 64k worlds")
+parser.add_argument("--eval_envs", type=int, default=320)
+parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--iterations", type=int, default=4000)
+parser.add_argument("--share", type=float, default=0.5, help="Share of the training worlds that track a clip")
+parser.add_argument("--schedule", default="fixed", choices=["fixed", "two_stage", "progress", "credit", "deficit"])
+parser.add_argument("--switch", type=int, default=500, help="Iteration at which two_stage starts the goal worlds")
+parser.add_argument("--interval", type=int, default=100, help="Iterations between changes of the share")
+parser.add_argument("--delta", type=float, default=0.15, help="Distance of the shares of the two trial learners")
+parser.add_argument("--move", type=float, default=0.1, help="Change of the share after a trial")
+parser.add_argument("--margin", type=float, default=0.01, help="Lead in success that decides a trial")
+parser.add_argument("--floor", type=float, default=0.05, help="Smallest share of the deficit schedule")
+parser.add_argument("--allocation", default="uniform", choices=["uniform", "deficit"], help="Worlds of the tasks")
+parser.add_argument("--smooth", type=float, default=0.5, help="Weight of the last trial in the success of a task")
+parser.add_argument("--gate", action="store_true", help="Give a kind of world to a task only when it can teach it")
+parser.add_argument(
+    "--starts", default="uniform", choices=["uniform", "loss", "sgs"], help="Frames and waypoints that worlds start on"
+)
+parser.add_argument("--sgs_history", type=int, default=100, help="Outcomes that a start of a course keeps")
+parser.add_argument("--sgs_target", type=float, default=0.66, help="Success at which SGS draws a start most")
+parser.add_argument("--sgs_kappa", type=float, default=5.0, help="Concentration of the kernel of SGS")
+parser.add_argument("--sgs_temperature", type=float, default=2.0)
+parser.add_argument("--sgs_floor", type=float, default=1.0e-4, help="Least weight of a start, so every one is drawn")
+parser.add_argument(
+    "--deadline", default="total", choices=["total", "segment"], help="Time of a course: in all, or per waypoint"
+)
+parser.add_argument("--teacher_log", default=None, help="Path of the log of the teacher, for its success per task")
+parser.add_argument("--holdout_levels", default="", help="Levels that no training world gets, as 0.9,1.1")
+parser.add_argument("--holdout_clips", default="", help="Numbers of the clips that no training world gets")
+parser.add_argument("--late_clips", default="", help="Numbers of the clips that training worlds get only later on")
+parser.add_argument(
+    "--late_from", type=float, default=0.3, help="Share of the iterations before the late clips come in"
+)
+parser.add_argument("--late_share", type=float, default=0.5, help="Share of the worlds that the late clips then get")
+parser.add_argument(
+    "--max_step", type=float, default=0.0, help="Leave out tasks with a climb taller than this [m]; 0 keeps all"
+)
+parser.add_argument("--goal_only_levels", default="", help="Levels without a clip: goal worlds from the first frame")
+parser.add_argument("--ladder", default="0,1,2,3,4,4,4,4", help="Rungs of the evaluation worlds of a task")
+parser.add_argument("--away", type=float, default=0.5, help="Share of the goal worlds that start away from the clip")
+parser.add_argument("--offset", type=float, default=0.5, help="Largest distance of such a start along x and y [m]")
+parser.add_argument("--turn", type=float, default=0.5, help="Largest turn of such a start [rad]")
+parser.add_argument("--lost", type=float, default=0.3, help="RMS body distance that ends a tracking episode [m]")
+parser.add_argument("--lookahead", type=float, default=1.0e6, help="Steps that a tracking goal runs ahead")
+parser.add_argument("--extra", type=float, default=2.0, help="Time of a goal episode beyond that of the clip [s]")
+parser.add_argument("--radius", type=float, default=0.3, help="Distance to the goal that counts as reaching it [m]")
+parser.add_argument("--steps", type=int, default=10)
+parser.add_argument("--epochs", type=int, default=4)
+parser.add_argument("--lr", type=float, default=1.0e-3)
+parser.add_argument("--kl", type=float, default=0.15)
+parser.add_argument(
+    "--kl_final", type=float, default=None, help="KL target that --kl decays to, geometrically, over --kl_decay"
+)
+parser.add_argument("--kl_decay", default="0.5,0.75", help="Fractions of the iterations where the KL target decays")
+parser.add_argument("--minibatches", type=int, default=4)
+parser.add_argument("--clip", type=float, default=0.3)
+parser.add_argument("--value_coef", type=float, default=4.0)
+parser.add_argument("--max_lr", type=float, default=2.0e-3, help="Largest learning rate of the KL controller")
+parser.add_argument(
+    "--reward_clip", type=float, default=30.0, help="Bound of the reward of a step, which a goal (20) stays within"
+)
+parser.add_argument("--lam", type=float, default=0.97)
+parser.add_argument("--action_scale", type=float, default=0.5, help="Scale of the policy's actions [rad]")
+parser.add_argument("--failed", type=float, default=1.0, help="Factor on the penalty of a failed episode")
+parser.add_argument("--ema", type=float, default=1.0, help="Weight of the new action in the low-pass of the actions")
+parser.add_argument("--damping", type=float, default=0.04, help="Damping of the stiff gains over their stiffness")
+parser.add_argument("--gains", default="soft", choices=["soft", "stiff"], help="Gains of the joints")
+parser.add_argument(
+    "--residual_rad",
+    type=float,
+    default=0.0,
+    help="The same scale of a tracker's corrections for all joints [rad], in place of the factor",
+)
+parser.add_argument("--residual", type=float, default=0.5, help="Factor on the scale of a tracker's corrections")
+parser.add_argument("--action_rate", type=float, default=1.0, help="Factor on the cost of the rate of the actions")
+parser.add_argument("--power", type=float, default=1.0, help="Factor on the cost of the power of the joints")
+parser.add_argument(
+    "--joint_limits", type=float, default=0.0, help="Factor on the cost of joints past their soft limits"
+)
+parser.add_argument(
+    "--unsafe", type=float, default=0.0, help="Factor on the cost of force on links that must not carry the robot"
+)
+parser.add_argument(
+    "--unsafe_limit", type=float, default=1.0e9, help="Force on such a link that ends the episode as a failure [N]"
+)
+parser.add_argument("--impact", type=float, default=0.0, help="Factor on the cost of foot forces past twice the weight")
+parser.add_argument(
+    "--unsafe_after",
+    type=int,
+    default=0,
+    help="Iteration from which the unsafe limit ends goal episodes (before: cost only)",
+)
+parser.add_argument(
+    "--unsafe_track", action="store_true", help="Let the unsafe limit end tracking episodes too (default: cost only)"
+)
+parser.add_argument("--impact_limit", type=float, default=1.0e9, help="Foot force that ends the episode [N]")
+parser.add_argument(
+    "--clean_starts", action="store_true", help="Goal worlds do not start on frames that rest an unsafe link on a box"
+)
+parser.add_argument(
+    "--contact_grace", type=int, default=0, help="First steps of an episode in which contact forces end none"
+)
+parser.add_argument(
+    "--deadline_cost",
+    type=float,
+    default=0.0,
+    help="Cost of a goal episode that runs out of time, as an early end costs 10 (0: free, so waiting pays)",
+)
+parser.add_argument("--hard", type=float, default=0.0, help="Factor on the exponential cost of forces past 500 N")
+parser.add_argument("--hands", type=float, default=0.0, help="Weight of the hand contact reward of tracking worlds")
+parser.add_argument(
+    "--ee_lost", type=float, default=0.0, help="Hand or foot height error that ends a tracking episode [m] (0: none)"
+)
+parser.add_argument("--tracker", action="store_true", help="Train a tracker: the policy observes the clip")
+parser.add_argument("--down_clips", default="", help="Clips that get a down task, as 0,5 (default: all)")
+parser.add_argument(
+    "--down_start", default="last", choices=["last", "mid", "first", "top"], help="Frame a down task starts on"
+)
+parser.add_argument(
+    "--bank", type=float, default=0.0, help="Share of course goal worlds restarted from a saved arrival before the goal"
+)
+parser.add_argument("--clip_report", action="store_true", help="Print each clip's hand and unsafe contact frames")
+parser.add_argument(
+    "--progress", type=float, default=0.0, help="Reward per metre a goal world's root comes closer to its goal"
+)
+parser.add_argument("--teacher", default=None, help="Path of a tracker whose actions the tracking worlds imitate")
+parser.add_argument("--imitation", type=float, default=1.0, help="Weight of the distance to the teacher's actions")
+parser.add_argument("--distill", default=None, help="Path of a full policy whose actions every training world imitates")
+parser.add_argument(
+    "--distill_half", type=float, default=0.5, help="Share of the iterations over which imitation gives way to PPO"
+)
+parser.add_argument("--kind_norm", action="store_true", help="Normalize the advantages of each kind of world")
+parser.add_argument("--upright", type=float, default=1.0, help="Weight of the upright posture in goal worlds")
+parser.add_argument(
+    "--style",
+    type=float,
+    default=0.0,
+    help="Weight of the style reward of goal worlds, from a discriminator of the clips",
+)
+parser.add_argument("--style_lr", type=float, default=1.0e-4, help="Learning rate of the style discriminator")
+parser.add_argument(
+    "--style_scene",
+    type=float,
+    default=0.0,
+    help="Range [m] of the scene the style discriminator sees from each key body (0: it sees the pose only)",
+)
+parser.add_argument("--body_scale", type=float, default=100.0, help="Sharpness of the body position reward [1/m^2]")
+parser.add_argument("--init_std", type=float, default=0.3)
+parser.add_argument("--entropy", type=float, default=0.0)
+parser.add_argument("--gamma_track", type=float, default=0.97)
+parser.add_argument("--gamma_goal", type=float, default=0.997)
+parser.add_argument("--hidden", type=int, nargs="+", default=[512, 256, 128])
+parser.add_argument("--log_interval", type=int, default=200)
+parser.add_argument("--out", default=None, help="Path of a JSON file with the log")
+parser.add_argument("--save", default=None, help="Path of a file for the final policy")
+parser.add_argument("--load", default=None, help="Path of a policy to start from")
+parser.add_argument("--frozen", action="store_true", help="Evaluate the loaded policy without training it")
+parser.add_argument(
+    "--first_episode", action="store_true", help="Count only the first episode of each evaluation world"
+)
+parser.add_argument("--video", default=None, help="Path of an MP4 of the final policy in the evaluation worlds")
+parser.add_argument("--video_steps", type=int, default=750)
+parser.add_argument("--drive", action="store_true", help="Trace the teacher's actions through the policy's action path")
+parser.add_argument("--playback", action="store_true", help="Show the clips themselves in the video, without physics")
+parser.add_argument(
+    "--trace", default=None, help="Path of an NPZ of the joints of the evaluation worlds under the final policy"
+)
+args = parser.parse_args()
+
+TASK, DEVICE = "Isaac-Parkour-G1-MDP2", "cuda:0"
+START = "events.start_episode"
+T, E = args.num_envs, args.eval_envs
+N = T + E
+RUNGS = 5
+TAIL = 0.667  # [s]
+# With the credit schedule, two learners with a share of the worlds each try shares on either side of the current one.
+A = 2 if args.schedule == "credit" else 1
+if T % A or E % A:
+    parser.error("Training and evaluation world counts must each be divisible by the learner count.")
+TA, EA = T // A, E // A
+torch.manual_seed(args.seed)
+torch.backends.cuda.matmul.allow_tf32 = True
+
+clips = CLIPS if args.clips == "all" else tuple(f"climb_{int(clip):02d}" for clip in args.clips.split(","))
+clips += tuple(f"climb_{int(clip):02d}" for clip in args.courses.split(",") if clip)
+levels = tuple(args.levels.split(","))
+cfg = resolve_presets(load_cfg_from_registry(TASK, "env_cfg_entry_point"), selected=("newton_mjwarp",))
+cfg.sim.device, cfg.scene.num_envs, cfg.seed = DEVICE, N, args.seed
+if args.triangle_pairs:
+    cfg.sim.physics.collision_cfg.max_triangle_pairs = args.triangle_pairs
+cfg.scene.terrain.terrain_generator = g1_terrain(clips, levels)
+cfg.task = g1_task(
+    clips,
+    levels,
+    reference_input=args.tracker,
+    root_height=args.root_height,
+    actor=args.actor,
+    randomize=tuple(filter(None, args.randomize.split(","))),
+)
+cfg.task.rewards["body_pos"].params["scale"] = args.body_scale
+cfg.task.terminations["foot_impact"].params["threshold"] = args.impact_limit
+for name in ("unsafe_contact", "foot_impact"):
+    cfg.task.terminations[name].params["grace"] = args.contact_grace
+# The stiffer gains of the flat tracking task, to compare with those derived from the inertia of the motors.
+STIFF = {".*_hip_.*": 100.0, ".*_knee_joint": 150.0, ".*_ankle_.*": 40.0, "waist_.*": 150.0, ".*_shoulder_.*": 40.0,
+         ".*_elbow_joint": 40.0, ".*_wrist_.*": 20.0, ".*_hand_.*": 20.0}  # fmt: skip
+if ROBOT_USD:
+    del STIFF[".*_hand_.*"]
+if args.gains == "stiff":
+    cfg.scene.robot.actuators["body"].stiffness = STIFF
+    cfg.scene.robot.actuators["body"].damping = {joint: args.damping * gain for joint, gain in STIFF.items()}
+if args.video:
+    from video import add_camera, record
+
+    import isaaclab.sim as sim_utils
+
+    cfg.scene.terrain.visual_material = sim_utils.PreviewSurfaceCfg(diffuse_color=(0.55, 0.6, 0.68))
+    add_camera(cfg, eye=(3.0, -3.0, 1.2))
+env = gym.make(TASK, cfg=cfg).unwrapped
+arrays = env.state.arrays
+pending = arrays[mdp2.term_state(START, "pending")].torch
+episode = arrays[mdp2.term_state(START, "episode")].torch
+origin = arrays[mdp2.term_state("events.terrain_origin", "origin")].torch
+weights = env.state.reward_weights.torch
+clip_range = arrays[mdp2.term_state(START, "clip_range")].torch.long()
+root_pose = arrays[mdp2.term_state(START, "clip_root_pose")].torch
+
+
+def near_boxes(links, margin):
+    """Return, per frame of the clip table and link of ``links``, whether the clip has the link within ``margin`` of a
+    box, not the floor slab [m]; the clips are stored a level after the other."""
+    bodies = arrays[mdp2.term_state(START, "clip_body_pos")].torch
+    near = torch.zeros(bodies.shape[0], len(links), dtype=torch.bool, device=DEVICE)
+    for index, (clip, level) in enumerate((clip, level) for clip in clips for level in levels):
+        with open(os.path.join(MOTIONS_DIR, f"{clip}_z{level}.json")) as file:
+            boxes = [box for box in json.load(file)["boxes"] if max(box["size"][:2]) < 10.0]
+        begin, end = clip_range[index].tolist()
+        points = bodies[begin:end][:, links]  # (frames, links, 3), in the tile
+        for box in boxes:
+            yaw = box["yaw"]
+            turn = torch.tensor(
+                [[math.cos(yaw), math.sin(yaw), 0.0], [-math.sin(yaw), math.cos(yaw), 0.0], [0.0, 0.0, 1.0]],
+                device=DEVICE,
+            )
+            local = (points - torch.tensor(box["centre"], device=DEVICE)) @ turn.T
+            outside = (local.abs() - 0.5 * torch.tensor(box["size"], device=DEVICE)).clamp(min=0.0)
+            near[begin:end] |= outside.norm(dim=-1) < margin
+    return near
+
+
+body_names = env.scene["robot"].body_names
+# The frames where a clip has a hand on a box, whose hand contact reward of tracking worlds asks for the hand there.
+labels = arrays[mdp2.term_state(START, "clip_hand_contact")].torch
+labels.copy_(near_boxes([body_names.index(f"{side}_wrist_yaw_link") for side in ("left", "right")], 0.08).float())
+HAND_SHARE = float(labels.mean())
+# The frames where a clip rests a link that must not carry the robot on a box, which goal worlds do not start on with
+# --clean_starts: the unsafe limit would end them as soon as it may.
+unsafe_links = [i for i, name in enumerate(body_names) if re.fullmatch(UNSAFE, name)]
+UNSAFE_NEAR = near_boxes(unsafe_links, 0.05)
+UNSAFE_FRAME = UNSAFE_NEAR.any(-1)
+if args.clip_report:
+    # Per clip and level: the share of frames with a hand on a box, and with each unsafe link on one.
+    for index, (clip, level) in enumerate((clip, level) for clip in clips for level in levels):
+        begin, end = clip_range[index].tolist()
+        links = {
+            body_names[unsafe_links[k]]: round(float(v), 2)
+            for k, v in enumerate(UNSAFE_NEAR[begin:end].float().mean(0))
+            if v > 0
+        }
+        hands = float(labels[begin:end].any(-1).float().mean())
+        unsafe = float(UNSAFE_FRAME[begin:end].float().mean())
+        print(f"CLIP {clip} z{level} hands {hands:.2f} unsafe {unsafe:.2f} {links}")
+rewards = [op.name.removeprefix("rewards.") for op in env.mdp.term_ops if op.name.startswith("rewards.")]
+# The rewards of a world that tracks a clip, of one that reaches a goal, and of both.
+TRACKING = ("joint_pos", "joint_vel", "body_pos", "root_vel", "hand_contact")
+tracking_rewards = torch.tensor([float(name in TRACKING) for name in rewards], device=DEVICE)
+GOAL = ("goal_reached", "waypoint_reached", "failed", "is_alive", "upright")
+goal_rewards = torch.tensor([float(name in GOAL) for name in rewards], device=DEVICE)
+shared_rewards = 1.0 - tracking_rewards - goal_rewards
+default_weights = weights[0].clone()
+default_weights[rewards.index("upright")] *= args.upright
+default_weights[rewards.index("action_rate_l2")] *= args.action_rate
+default_weights[rewards.index("failed")] *= args.failed
+default_weights[rewards.index("joint_power")] *= args.power
+default_weights[rewards.index("joint_limits")] *= args.joint_limits
+default_weights[rewards.index("unsafe_contact")] *= args.unsafe
+default_weights[rewards.index("impact")] *= args.impact
+default_weights[rewards.index("hard_contact")] *= args.hard
+default_weights[rewards.index("hand_contact")] *= args.hands
+
+
+def steps(seconds):
+    """Return the steps of the controller in ``seconds``."""
+    return round(seconds / env.step_dt)
+
+
+def zeros(*shape):
+    return torch.zeros(*shape, device=DEVICE)
+
+
+# The clips of a column of the terrain follow each other in the clip table, a level after the other.
+origins = env.scene.terrain.terrain_origins
+tile_origin = torch.stack([origins[level, clip] for clip in range(len(clips)) for level in range(len(levels))])
+first, last = clip_range[:, 0], clip_range[:, 1]
+
+# A task is a clip, the frame it starts on, the frame whose root pose is its goal, and the frame after the last that
+# a world tracks. The robot stands on a box in the frames where its root is upright, slow, and as high over its
+# first frame as the box, less a margin: the goal is a third of a second into the longest such stretch, and a world
+# tracks the clip to two thirds of a second after the goal, or to the end of the stretch. The levels of a clip have
+# the same frames, so the middle level gives those of all of them.
+tasks, names = [], []
+# A course gives its waypoints instead: a task starts on its first and has its last for the goal.
+strides = []
+
+
+def climbable(clip, level):
+    """Return whether no climb of the clip at the level, between surfaces one after the other, exceeds ``max_step``."""
+    with open(os.path.join(MOTIONS_DIR, f"{clip}_z{level}.json")) as file:
+        boxes = json.load(file)["boxes"]
+    # The robot stands on the slab under the boxes, which spans the tile.
+    slab = max([box["size"][2] for box in boxes if min(box["size"][:2]) >= 3.0], default=0.0)
+    heights = sorted(box["size"][2] for box in boxes if min(box["size"][:2]) < 3.0)
+    return not args.max_step or max(b - a for a, b in zip([slab] + heights, heights)) <= args.max_step
+
+
+for c, clip in enumerate(clips):
+    with open(os.path.join(MOTIONS_DIR, f"{clip}_z{levels[len(levels) // 2]}.json")) as file:
+        course = json.load(file).get("course")
+    if course is not None:
+        # Every level of a course has its own waypoints: a tower turns where its own boxes do.
+        for row, level in enumerate(levels):
+            k = c * len(levels) + row
+            if not climbable(clip, level):
+                continue
+            with open(os.path.join(MOTIONS_DIR, f"{clip}_z{level}.json")) as file:
+                course = json.load(file)["course"]
+            begin = course["first"]
+            goal = begin + course["stride"] * (course["waypoints"] - 1)
+            assert first[k].item() + goal < last[k].item(), f"{clip} z{level}: the goal is past the clip's end"
+            tasks.append((k, first[k].item() + begin, first[k].item() + goal, last[k].item()))
+            names.append(f"{clip} z{level} course")
+            strides.append(course["stride"])
+        continue
+    k = c * len(levels) + len(levels) // 2
+    with open(os.path.join(MOTIONS_DIR, f"{clip}_z{levels[len(levels) // 2]}.json")) as file:
+        top = max(box["size"][2] for box in json.load(file)["boxes"] if box["size"][0] < 3.0)
+    pose = root_pose[first[k] : last[k]]
+    up = 1.0 - 2.0 * (pose[:, 3] ** 2 + pose[:, 4] ** 2)
+    speed = torch.gradient(pose[:, :3], spacing=env.step_dt, dim=0)[0].norm(dim=-1)
+    standing = (pose[:, 2] - pose[0, 2] > 0.8 * top - 0.12) & (up > 0.94) & (speed < 0.5)
+    # The stretches of consecutive frames that stand on a box, as their first frame and the frame after their last.
+    edges = torch.diff(standing.int(), prepend=standing.new_zeros(1).int(), append=standing.new_zeros(1).int())
+    stretches = list(zip(edges.eq(1).nonzero().flatten().tolist(), edges.eq(-1).nonzero().flatten().tolist()))
+    if not stretches or max(stop - begin for begin, stop in stretches) < steps(0.2):
+        continue
+    begin, stop = max(stretches, key=lambda stretch: stretch[1] - stretch[0])
+    goal = begin + min(steps(0.333), (stop - begin) // 2)
+    for row, level in enumerate(levels):
+        k = c * len(levels) + row
+        if not climbable(clip, level):
+            continue
+        end = min(goal + steps(TAIL), stop - 1, last[k].item() - first[k].item() - 2) + 1
+        if "up" in args.goals.split(","):
+            tasks.append((k, first[k].item(), first[k].item() + goal, first[k].item() + end))
+            names.append(f"{clip} z{level} up")
+            strides.append(0)
+        down_ok = not args.down_clips or int(clip.split("_")[1]) in {int(c) for c in args.down_clips.split(",")}
+        if "down" in args.goals.split(",") and down_ok and root_pose[last[k] - 1, 2] - root_pose[first[k], 2] < 0.2:
+            # The way down starts on the last frame that stands on the box, with --down_start mid halfway through that
+            # stretch, where the robot stands still rather than leaning off the edge, with first at its start, or with
+            # top where the stand of the up task begins, so that turning and crouching on the box are part of it.
+            down = {
+                "last": stretches[-1][1] - 1,
+                "mid": (stretches[-1][0] + stretches[-1][1]) // 2,
+                "first": stretches[-1][0],
+                "top": begin,
+            }[args.down_start]
+            tasks.append((k, first[k].item() + down, last[k].item() - 1, last[k].item()))
+            names.append(f"{clip} z{level} down")
+            strides.append(0)
+        if "updown" in args.goals.split(",") and down_ok and root_pose[last[k] - 1, 2] - root_pose[first[k], 2] < 0.2:
+            # The whole clip in one episode: on the box and back down to where the clip ends.
+            tasks.append((k, first[k].item(), last[k].item() - 1, last[k].item()))
+            names.append(f"{clip} z{level} updown")
+            strides.append(0)
+tasks = torch.tensor(tasks, device=DEVICE)
+stride = torch.tensor(strides, device=DEVICE)
+WAYPOINTS = ((tasks[:, 2] - tasks[:, 1]) // stride.clamp(min=1)).clamp(min=1)
+# The waypoints a world on a course heads for from each rung: rung r starts on waypoint r, the last on the first.
+first_waypoint = torch.arange(RUNGS, device=DEVICE) % (RUNGS - 1)
+SEGMENTS = (WAYPOINTS[:, None] - torch.minimum(first_waypoint[None], WAYPOINTS[:, None] - 1)).float()
+TASKS = len(tasks)
+# The tasks that the training worlds get, and the share of them that each has: of the goal worlds, then of the
+# tracking worlds.
+held_levels = [f" z{level} " for level in args.holdout_levels.split(",") if level]
+held_clips = [f"climb_{int(clip):02d} " for clip in args.holdout_clips.split(",") if clip]
+seen = torch.tensor([not any(part in name for part in held_levels + held_clips) for name in names], device=DEVICE)
+# Tasks on levels without a clip of their own have a first frame and a goal only: no tracking worlds, and every world
+# starts on the first frame.
+goal_only = torch.tensor([any(f" z{level} " in name for level in args.goal_only_levels.split(",") if level)
+                          for name in names], dtype=torch.bool, device=DEVICE)  # fmt: skip
+goal_only |= stride > 0
+# A curriculum of tasks: the late clips (say, courses that add a leg) join once the others are learned in part.
+late = torch.tensor([any(f"climb_{int(c):02d} " in name for c in args.late_clips.split(",") if c) for name in names],
+                    device=DEVICE)  # fmt: skip
+kind_seen = torch.stack([seen & ~late, seen & ~goal_only & ~late])
+task_shares = kind_seen.float() / kind_seen.sum(1, keepdim=True)
+# The share of the worlds of a task that start on each stretch of the way to its goal, between two rungs.
+stretch_shares = torch.full((TASKS, RUNGS - 1), 1.0 / (RUNGS - 1), device=DEVICE)
+# How often the teacher stands at the goal of every task from its first frame.
+teachable = torch.ones(TASKS, device=DEVICE)
+if args.teacher_log:
+    with open(args.teacher_log) as file:
+        teacher_log = json.load(file)
+    by_task = {name: rungs[0] for name, rungs in zip(teacher_log["tasks"], teacher_log["history"][-1]["eval/tasks"])}
+    teachable = torch.tensor([by_task.get(name, 0.0) for name in names], device=DEVICE)
+
+# Success Guided Sampling (arXiv 2610.12465) of the starts of the goal worlds on courses. A start is a course, the
+# waypoint the world starts on, and whether it starts there displaced, which only the first waypoint does: its slot
+# is the waypoint, or WMAX for the displaced first. Each keeps its last outcomes, whether the world finished the
+# course; a start without any counts as one at the target success, so that each is tried early on.
+course_tasks = (stride > 0).nonzero().flatten()
+WMAX = int(WAYPOINTS[course_tasks].max().item()) if len(course_tasks) else 0
+slots = torch.arange(WMAX + 1, device=DEVICE)
+sgs_valid = ((slots[None] < WAYPOINTS[course_tasks, None]) | (slots[None] == WMAX)) & seen[course_tasks, None]
+sgs_outcomes = torch.zeros(len(course_tasks), WMAX + 1, args.sgs_history, device=DEVICE)
+sgs_count = torch.zeros(len(course_tasks), WMAX + 1, device=DEVICE)
+# The start of every world's running and next episode on a course, as an index into the flat starts, or -1.
+sgs_next, sgs_running = (torch.full((T,), -1, dtype=torch.long, device=DEVICE) for _ in range(2))
+
+
+def sgs_weights():
+    """Return the probabilities of the starts: the Beta kernel of SGS, floored, through a softmax at a temperature."""
+    filled = sgs_count.clamp(max=args.sgs_history)
+    p = torch.where(filled > 0, sgs_outcomes.sum(-1) / filled.clamp(min=1.0), torch.full_like(filled, args.sgs_target))
+    t, kappa, eps = args.sgs_target, args.sgs_kappa, args.sgs_floor
+    w = ((p + eps) ** (kappa * t) * (1.0 - p + eps) ** (kappa * (1.0 - t))).clamp(min=eps)
+    logits = torch.log(w + eps) / max(args.sgs_temperature, 1.0)
+    return torch.softmax(torch.where(sgs_valid, logits, -torch.inf).flatten(), 0)
+
+
+def sgs_record(worlds, success):
+    """Keep the outcome of the episodes of the training worlds in ``worlds`` that ran from a start of a course."""
+    index = sgs_running[worlds]
+    index, success = index[index >= 0], success[worlds][index >= 0]
+    if len(index):
+        slot = (sgs_count.view(-1)[index] % args.sgs_history).long()
+        sgs_outcomes.view(-1, args.sgs_history)[index, slot] = success
+        sgs_count.view(-1).index_add_(0, index, torch.ones_like(success))
+
+
+# Of every world: the kind of its running episode and of its next one. Kind 1 tracks a clip, kind 0 reaches a goal.
+# The training worlds come first, a block per learner, then the evaluation worlds, a block per learner.
+meta = {name: torch.zeros(N, dtype=torch.long, device=DEVICE) for name in ("kind", "next_kind", "tile", "next_tile")}
+arm = torch.cat([torch.arange(T, device=DEVICE) // TA, torch.arange(E, device=DEVICE) // EA])
+train = [slice(a * TA, (a + 1) * TA) for a in range(A)]
+evals = [slice(T + a * EA, T + (a + 1) * EA) for a in range(A)]
+# Every learner evaluates the same tasks from the same rungs.
+ladder = torch.tensor([int(value) for value in args.ladder.split(",")], device=DEVICE)
+if TASKS * len(ladder) > EA:
+    parser.error(f"Use at least --eval_envs {A * TASKS * len(ladder)} to cover every task and ladder entry.")
+if args.frozen and EA % (TASKS * len(ladder)):
+    parser.error(f"Balanced frozen evaluation requires --eval_envs in multiples of {A * TASKS * len(ladder)}.")
+slot = torch.arange(E, device=DEVICE) % EA
+rung, eval_task = ladder[slot % len(ladder)], (slot // len(ladder)) % TASKS
+base = {"credit": 1.0 - args.delta, "fixed": args.share, "deficit": 1.0 if args.gate else 0.5}.get(args.schedule, 1.0)
+shares = torch.full((A,), base, device=DEVICE)
+if args.schedule == "credit":
+    shares[0], shares[1] = base + args.delta, base - args.delta
+gamma = zeros(T)
+offset_range = torch.tensor([args.offset, args.offset, args.turn], device=DEVICE)
+
+
+def write_episodes(task, frame, tracks, offset, index):
+    """Return the episodes of worlds that start on ``frame`` of ``task``, tracking the clip where ``tracks`` is one."""
+    goal = task[:, 2]
+    values = zeros(len(frame), pending.shape[1])
+    # The clip of a task ends a little after its goal: a world that tracks it then holds its last frame.
+    values[:, 0], values[:, 1], values[:, 2] = frame, task[:, 3], goal
+    values[:, 3] = tracks * args.lookahead + (1.0 - tracks) * 1.0e6
+    values[:, 4] = tracks * args.lost**2 + (1.0 - tracks) * 1.0e9
+    values[:, 5] = (1.0 - tracks) * args.radius
+    # A goal world has the time that the clip takes to its goal and some, and a tracking world as much: it holds the
+    # last frame of its clip for as long as a goal world may stand at the goal.
+    values[:, 6] = tracks * (goal - frame + steps(args.extra)) + (1.0 - tracks) * 1.0e9
+    values[:, 7] = tracks * 1.0e9 + (1.0 - tracks) * (goal - frame + steps(args.extra))
+    values[:, 8:11] = offset
+    # On a course, the goal steps through the waypoints after the one it starts on, with time for each.
+    gap = stride[index]
+    on_course = gap > 0
+    left = (goal - frame) // gap.clamp(min=1)
+    values[:, 7] = torch.where(on_course, steps(args.segment) * left.float(), values[:, 7])
+    values[:, 11] = gap
+    if args.deadline == "segment":
+        # A world on a course has the time of a waypoint for each: reaching one gives it the time of the next.
+        values[:, 7] = torch.where(on_course, float(steps(args.segment)), values[:, 7])
+        values[:, 12] = on_course * float(steps(args.segment))
+    # A course spans its tile: a world leaves it near the edge, and other tasks 3.5 m from the middle.
+    values[:, 13] = torch.where(on_course, 0.5 * TILE_SIZE - 0.3, 3.5)
+    # Links that must not carry the robot end a goal world's episode past the unsafe limit once the schedule allows
+    # (an evaluation world always), a tracking world's only with --unsafe_track; a tracking world's hands and feet
+    # end it when they lose the clip's height.
+    limit = args.unsafe_limit if args.unsafe_limit < 1.0e8 else 0.0
+    goal_limit = limit if (index is eval_task or k >= args.unsafe_after) else 0.0
+    values[:, 14] = tracks * (limit if args.unsafe_track else 0.0) + (1.0 - tracks) * goal_limit
+    values[:, 15] = tracks * args.ee_lost
+    return values
+
+
+def course_start(index, waypoint):
+    """Return the frame of ``waypoint`` of the course tasks in ``index``, the first frame of the others."""
+    task = tasks[index]
+    last = (task[:, 2] - task[:, 1]) // stride[index].clamp(min=1)
+    return task[:, 1] + stride[index] * torch.minimum(waypoint, (last - 1).clamp(min=0))
+
+
+def draw():
+    """Write the next episode of every world.
+
+    A training world tracks a clip with the share of its learner, and starts on a frame of its task before the goal.
+    A goal world may start on the first frame instead, away from where the clip starts. The evaluation worlds of a
+    task start on the first frame of the task and on frames a quarter, a half, and three quarters of the way to the
+    goal, and, on the last rung, on the first frame, away from where the clip starts.
+    """
+    kind = (torch.rand(T, device=DEVICE) < shares[arm[:T]]).long()
+    drawn = torch.multinomial(task_shares, T, replacement=True)
+    drawn = torch.where(kind == 1, drawn[1], drawn[0])
+    task = tasks[drawn]
+    begin, goal = task[:, 1], task[:, 2]
+    way = torch.rand(T, device=DEVICE)
+    if args.starts == "loss":
+        # A stretch of the way to the goal, drawn by the episodes that it loses, and a frame in it.
+        stretch = torch.multinomial(stretch_shares[drawn], 1).squeeze(1)
+        way = (stretch + way) / (RUNGS - 1)
+    frame = begin + (way * (goal - begin - steps(0.167))).long()
+    if args.clean_starts:
+        # A goal world draws again, up to four times, a frame that rests an unsafe link on a box; then starts at the
+        # first frame of its task.
+        for _ in range(4):
+            bad = (kind == 0) & UNSAFE_FRAME[frame]
+            way = torch.rand(T, device=DEVICE)
+            frame = torch.where(bad, begin + (way * (goal - begin - steps(0.167))).long(), frame)
+        frame = torch.where((kind == 0) & UNSAFE_FRAME[frame], begin, frame)
+    away = (kind == 0) & (torch.rand(T, device=DEVICE) < args.away)
+    frame = torch.where(away | goal_only[drawn], begin, frame)
+    # A world on a course starts on any waypoint but the last, displaced only on the floor at the first.
+    waypoint = (torch.rand(T, device=DEVICE) * WAYPOINTS[drawn]).long()
+    on_course = stride[drawn] > 0
+    frame = torch.where(on_course, course_start(drawn, waypoint), frame)
+    away &= ~on_course | (waypoint == 0)
+    if args.starts == "sgs":
+        # Goal worlds on a course take their course, waypoint and displacement from SGS instead.
+        sgs = (kind == 0) & on_course
+        start_index = torch.multinomial(sgs_weights(), T, replacement=True)
+        course, slot = start_index // (WMAX + 1), start_index % (WMAX + 1)
+        drawn = torch.where(sgs, course_tasks[course], drawn)
+        task = tasks[drawn]
+        waypoint = torch.where(slot == WMAX, 0, slot)
+        frame = torch.where(sgs, course_start(drawn, waypoint), frame)
+        away = torch.where(sgs, slot == WMAX, away)
+        sgs_next.copy_(torch.where(sgs, start_index, -1))
+    offset = away[:, None] * (2.0 * torch.rand(T, 3, device=DEVICE) - 1.0) * offset_range
+    pending[:T] = write_episodes(task, frame, kind.float(), offset, drawn)
+    origin[:T] = tile_origin[task[:, 0]]
+    meta["next_kind"][:T] = kind
+    meta["next_tile"][:T] = task[:, 0]
+
+    task = tasks[eval_task]
+    begin, goal = task[:, 1], task[:, 2]
+    frame = begin + (rung % (RUNGS - 1)) * (goal - begin - steps(0.167)) // (RUNGS - 1)
+    frame = torch.where((rung == RUNGS - 1) | goal_only[eval_task], begin, frame)
+    # On a course, rung r starts on waypoint r, and the last rung on the first, displaced.
+    on_course = stride[eval_task] > 0
+    frame = torch.where(on_course, course_start(eval_task, rung % (RUNGS - 1)), frame)
+    offset = (rung == RUNGS - 1)[:, None] * (2.0 * torch.rand(E, 3, device=DEVICE) - 1.0) * offset_range
+    offset *= (~on_course | (rung % (RUNGS - 1) == 0))[:, None]
+    pending[T:] = write_episodes(task, frame, zeros(E), offset, eval_task)
+    origin[T:] = tile_origin[task[:, 0]]
+    meta["next_tile"][T:] = task[:, 0]
+
+
+def start(worlds):
+    """Give the worlds in the mask ``worlds``, which just reset, the rewards of the kind of their new episode."""
+    meta["kind"].copy_(torch.where(worlds, meta["next_kind"], meta["kind"]))
+    meta["tile"].copy_(torch.where(worlds, meta["next_tile"], meta["tile"]))
+    sgs_running.copy_(torch.where(worlds[:T], sgs_next, sgs_running))
+    tracks = (meta["kind"] == 1).float()[:, None]
+    kind_weights = default_weights * (tracks * tracking_rewards + (1.0 - tracks) * goal_rewards + shared_rewards)
+    weights.copy_(torch.where(worlds[:, None], kind_weights, weights))
+    gamma.copy_(tracks[:T, 0] * args.gamma_track + (1.0 - tracks[:T, 0]) * args.gamma_goal)
+
+
+k = 0  # The iteration, which the training loop advances; the unsafe schedule reads it.
+draw()
+obs = env.reset()[0]
+start(torch.ones(N, dtype=torch.bool, device=DEVICE))
+learners = []
+for a in range(A):
+    ppo = HybridPPO(
+        obs["policy"].shape[1],
+        env.mdp.action_dim,
+        TA,
+        DEVICE,
+        args.hidden,
+        args.steps,
+        epochs=args.epochs,
+        minibatches=args.minibatches,
+        lr=args.lr,
+        max_lr=args.max_lr,
+        kl=args.kl,
+        lam=args.lam,
+        clip=args.clip,
+        value_coef=args.value_coef,
+        entropy=args.entropy,
+        init_std=args.init_std,
+        critic_dim=obs["critic"].shape[1],
+        kinds=meta["kind"][train[a]],
+        kind_norm=args.kind_norm,
+        imitation=args.teacher is not None or args.distill is not None,
+    )
+    ppo.gamma = gamma[train[a]]
+    ppo.imitation_coef.fill_(args.imitation)
+    learners.append(ppo)
+if args.load:
+    for ppo in learners:
+        ppo.agent.load_state_dict(torch.load(args.load))
+# The learners start from the same policy.
+for ppo in learners[1:]:
+    ppo.agent.load_state_dict(learners[0].agent.state_dict())
+
+# A tracker observes the frame that its world tracks, which ends the critic's observations, in place of the last
+# action, which ends the policy's, and corrects the joint positions of that frame, which start the frame.
+ACTIONS = env.mdp.action_dim
+robot = env.scene["robot"]
+moved = [joint for joint, name in enumerate(robot.joint_names) if "_hand_" not in name]
+default_joint_pos = robot.data.default_joint_pos.torch[0, moved]
+
+
+def per_joint(table):
+    """Return the value of ``table``, which maps expressions of joint names to values, for each moved joint."""
+    names = [robot.joint_names[joint] for joint in moved]
+    return torch.tensor([next(v for k, v in table.items() if re.fullmatch(k, name)) for name in names], device=DEVICE)
+
+
+# A unit of action moves the target of a joint by a quarter of the angle at which its gain gives its largest
+# torque. A tracker corrects the frame it tracks by a part of that.
+UNIT = 0.25 * per_joint(EFFORT) / per_joint(STIFF if args.gains == "stiff" else STIFFNESS)
+RESIDUAL = torch.full_like(UNIT, args.residual_rad) if args.residual_rad else args.residual * UNIT
+SCALE = RESIDUAL if args.tracker else torch.full_like(UNIT, args.action_scale)
+teacher = None
+if args.teacher:
+    tracker = torch.load(args.teacher)
+    # The critic holds the observations of a full policy, the episode, and the frame that a tracker observes.
+    REFERENCE = len(robot.joint_names) + 3 * robot.num_bodies
+    FULL = obs["critic"].shape[1] - 3 - REFERENCE
+    assert tracker["obs.mean"].numel() == FULL - ACTIONS + REFERENCE
+    hidden = [layer.shape[0] for name, layer in tracker.items() if name.startswith("actor.") and layer.dim() == 2][:-1]
+    teacher = Agent(tracker["obs.mean"].numel(), ACTIONS, hidden, args.init_std, obs["critic"].shape[1])
+    teacher.to(DEVICE).load_state_dict(tracker)
+
+
+expert = None
+if args.distill:
+    # As PHP distills its experts: the policy acts, a full policy that the critic's observations start with labels
+    # every world, and the weight of its labels falls from one to a tenth over the first ``distill_half`` of the
+    # iterations while that of PPO rises. The student starts from the expert's critic, which reads the same.
+    state = torch.load(args.distill)
+    REFERENCE = len(robot.joint_names) + 3 * robot.num_bodies
+    FULL = obs["critic"].shape[1] - 3 - REFERENCE
+    assert state["obs.mean"].numel() == FULL
+    hidden = [layer.shape[0] for name, layer in state.items() if name.startswith("actor.") and layer.dim() == 2][:-1]
+    expert = Agent(FULL, ACTIONS, hidden, args.init_std, obs["critic"].shape[1]).to(DEVICE)
+    expert.load_state_dict(state)
+    if not args.load:
+        for ppo in learners:
+            for name in ("critic", "critic_obs", "returns"):
+                getattr(ppo.agent, name).load_state_dict(getattr(expert, name).state_dict())
+
+
+# The style of goal worlds (Adversarial Motion Priors, arXiv 2104.02180): a discriminator tells the transitions of the
+# clips from those of the goal worlds, and a goal world is rewarded by how much its transition looks like a clip's.
+# A transition is two successive poses at the control rate, which is the rate of the clips. A pose is the moved joints
+# and the positions of the hands, elbows, knees, feet and torso from the pelvis, in the frame of the pelvis's heading
+# (from the line between the hips), so that it reads the same in the simulation and in the clips. With --style_scene,
+# a pose also holds where the scene is from each key body and the pelvis: the vector to the nearest surface of a box
+# or of the floor, cut at the range, in the same frame: the relations of body and scene that the clips' retargeting
+# keeps. The discriminator then judges a pose in its place, such as a hand on a box. InterPhys (arXiv 2302.00883) and
+# PhysHSI (arXiv 2510.11072) give theirs the pose of one object instead; here nothing names an object, a body's
+# contact or a task, and any number of surfaces, an object to carry among them, read the same.
+STYLE_BODIES = [robot.body_names.index(name) for name in (
+    "torso_link", "left_wrist_yaw_link", "right_wrist_yaw_link", "left_elbow_link", "right_elbow_link",
+    "left_knee_link", "right_knee_link", "left_ankle_roll_link", "right_ankle_roll_link")]  # fmt: skip
+HIPS = [robot.body_names.index("left_hip_roll_link"), robot.body_names.index("right_hip_roll_link")]
+
+
+def tile_boxes():
+    """The boxes of every tile, padded: centres (tiles, boxes, 3), half sizes (empty for padding), and yaws."""
+    tiles = [[] for _ in range(len(clips) * len(levels))]
+    for c, clip in enumerate(clips):
+        for row, level in enumerate(levels):
+            with open(os.path.join(MOTIONS_DIR, f"{clip}_z{level}.json")) as file:
+                tiles[c * len(levels) + row] = json.load(file)["boxes"]
+    most = max(len(boxes) for boxes in tiles)
+    centre, half, yaw = zeros(len(tiles), most, 3), zeros(len(tiles), most, 3), zeros(len(tiles), most)
+    centre[..., 2] = -100.0
+    for k, boxes in enumerate(tiles):
+        for b, box in enumerate(boxes):
+            centre[k, b] = torch.tensor(box["centre"], device=DEVICE)
+            half[k, b] = 0.5 * torch.tensor(box["size"], device=DEVICE)
+            yaw[k, b] = box["yaw"]
+    return centre, half, yaw
+
+
+def scene_vectors(points, tile):
+    """The vectors from ``points`` (n, p, 3), from the origin of their ``tile`` (n), to the nearest surface, cut at
+    the range of --style_scene: the nearest point of a box (the point itself inside one) or of the floor."""
+    centre, half, yaw = (value[tile][:, None] for value in SCENE)
+    rel = points[:, :, None] - centre
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    x, y = c * rel[..., 0] + s * rel[..., 1], -s * rel[..., 0] + c * rel[..., 1]
+    local = torch.stack([x, y, rel[..., 2]], -1)
+    step = torch.maximum(torch.minimum(local, half), -half) - local
+    step = torch.stack([c * step[..., 0] - s * step[..., 1], s * step[..., 0] + c * step[..., 1], step[..., 2]], -1)
+    floor = torch.cat([torch.zeros_like(points[..., :2]), -points[..., 2:].clamp(min=0.0)], -1)
+    step = torch.cat([step, floor[:, :, None]], dim=2)
+    nearest = step.norm(dim=-1).argmin(dim=-1)
+    step = step.gather(2, nearest[..., None, None].expand(-1, -1, 1, 3)).squeeze(2)
+    return step * (args.style_scene / step.norm(dim=-1, keepdim=True).clamp(min=args.style_scene))
+
+
+def pose_features(joint_pos, body_pos, tile=None, tile_at=None):
+    """The pose of ``joint_pos`` (n, joints) and ``body_pos`` (n, bodies, 3): joints and bodies from the pelvis and,
+    with --style_scene, the scene from the bodies, the bodies' positions taken from ``tile_at`` (n, 3) of ``tile``."""
+    side = body_pos[:, HIPS[0], :2] - body_pos[:, HIPS[1], :2]
+    side = side / side.norm(dim=-1, keepdim=True).clamp(min=1.0e-6)
+    # The heading is the left of the hips turned a quarter to the right.
+    c, s = side[:, 1], -side[:, 0]
+
+    def heading(v):
+        x = c[:, None] * v[..., 0] + s[:, None] * v[..., 1]
+        y = -s[:, None] * v[..., 0] + c[:, None] * v[..., 1]
+        return torch.stack([x, y, v[..., 2]], -1).flatten(1)
+
+    parts = [joint_pos, heading(body_pos[:, STYLE_BODIES] - body_pos[:, :1])]
+    if args.style_scene > 0.0:
+        keys = body_pos[:, [0, *STYLE_BODIES]] - tile_at[:, None]
+        parts.append(heading(scene_vectors(keys, tile)))
+    return torch.cat(parts, dim=-1)
+
+
+class Style(torch.nn.Module):
+    """A least-squares discriminator of transitions, with a gradient penalty on the clips', and its reward."""
+
+    def __init__(self, reference):
+        super().__init__()
+        self.reference = reference
+        size = reference.shape[1]
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(size, 1024), torch.nn.ReLU(), torch.nn.Linear(1024, 512), torch.nn.ReLU(),
+            torch.nn.Linear(512, 1),
+        )  # fmt: skip
+        self.register_buffer("mean", reference.mean(0))
+        self.register_buffer("std", reference.std(0).clamp(min=1.0e-3))
+        self.optimizer = torch.optim.Adam(self.net.parameters(), lr=args.style_lr, betas=(0.5, 0.999))
+        self.log = {"real": 0.0, "fake": 0.0}
+
+    def forward(self, transitions):
+        return self.net((transitions - self.mean) / self.std).squeeze(-1)
+
+    def reward(self, transitions):
+        return (1.0 - 0.25 * (self(transitions) - 1.0).square()).clamp(min=0.0)
+
+    def update(self, fake, batches=4, size=4096):
+        for _ in range(batches):
+            f = fake[torch.randint(len(fake), (size,), device=DEVICE)]
+            r = self.reference[torch.randint(len(self.reference), (size,), device=DEVICE)].requires_grad_(True)
+            d_real, d_fake = self(r), self(f)
+            (grad,) = torch.autograd.grad(d_real.sum(), r, create_graph=True)
+            loss = (d_real - 1.0).square().mean() + (d_fake + 1.0).square().mean() + 2.5 * grad.square().sum(-1).mean()
+            self.optimizer.zero_grad()
+            loss.backward()
+            self.optimizer.step()
+        self.log = {"real": d_real.mean().item(), "fake": d_fake.mean().item()}
+
+
+style = None
+if args.style > 0.0:
+    # The transitions of the clips: every frame and the next of a clip that a task tracks, not courses' waypoints.
+    tracked = sorted({int(t[0]) for t, course, only in zip(tasks, (stride > 0).tolist(), goal_only.tolist())
+                      if not course and not only})  # fmt: skip
+    clip_joints = arrays[mdp2.term_state(START, "clip_joint_pos")].torch[:, moved]
+    clip_bodies = arrays[mdp2.term_state(START, "clip_body_pos")].torch
+    frames = torch.cat([torch.arange(first[k].item(), last[k].item() - 1, device=DEVICE) for k in tracked])
+    if args.style_scene > 0.0:
+        SCENE = tile_boxes()
+    # The tile of each frame of the clip table (the clips' body positions are from their tile's origin).
+    frame_tile = torch.zeros(len(clip_joints), dtype=torch.long, device=DEVICE)
+    for k in range(len(first)):
+        frame_tile[first[k] : last[k]] = k
+    # The retargeted clips float: a planted foot's ankle stands 2.5 cm higher over its surface than the simulated
+    # robot's (the 5th percentiles are 3.4 and 0.9 cm), so the clips see the scene from 2.5 cm lower.
+    float_up = torch.tensor([0.0, 0.0, 0.025], device=DEVICE).expand(len(clip_joints), 3)
+    poses = pose_features(clip_joints, clip_bodies, frame_tile, float_up)
+    style = Style(torch.cat([poses[frames], poses[frames + 1]], dim=-1)).to(DEVICE)
+    style_seen = torch.zeros(2, device=DEVICE)
+
+    def world_poses(tile):
+        """The poses of the training worlds, each on ``tile``."""
+        return pose_features(
+            robot.data.joint_pos.torch[:T, moved], robot.data.body_link_pose_w.torch[:T, :, :3], tile, tile_origin[tile]
+        )
+
+    style_fake, style_pose = [], world_poses(meta["tile"][:T])
+    print(
+        f"STYLE {len(frames)} transitions of {len(tracked)} clips, weight {args.style}, scene {args.style_scene} m",
+        flush=True,
+    )
+
+
+def distill_weights(k):
+    """Set the weights of imitation and of PPO for iteration ``k``."""
+    share = max(0.1, 1.0 - k / (args.distill_half * args.iterations))
+    for ppo in learners:
+        ppo.imitation_coef.fill_(args.imitation * share)
+        ppo.rl_coef.fill_(1.0 - share)
+
+
+def teacher_actions(obs, rows=slice(0, T)):
+    """Return the actions with which the policy sets the joint targets of the teacher, in the training worlds."""
+    reference = obs["critic"][rows, -REFERENCE:]
+    correction = teacher.actor(teacher.obs(torch.cat([obs["critic"][rows, : FULL - ACTIONS], reference], dim=-1)))
+    return (reference[:, moved] + RESIDUAL * correction - default_joint_pos) / SCALE
+
+
+# Of the episodes that ended since the last log row: per learner and kind of training world, and per learner, task
+# and rung of the evaluation worlds. And of the evaluation episodes that ended since the last trial, per learner.
+stats = {name: zeros(A, 2) for name in ("episodes", "success", "steps", "lost")}
+# Per kind of training world, the episodes that each termination ended, and those that ended in their first steps.
+terminations = [op.name.split(".", 1)[1] for op in env.mdp.ops[mdp2.Phase.TERMINATIONS]]
+# "Early" ends within 2 steps (a reset transient), 10, and the grace of the contact limits plus 20 steps.
+EARLY = (2, 10, args.contact_grace + 20)
+causes = {"terms": zeros(2, len(terminations)), "early": zeros(2, len(EARLY)), "expired": zeros(2)}
+# The steps of training worlds whose reward was clipped, and the largest reward magnitude, since the last log row.
+wild = zeros(2)
+evaluation = {name: zeros(A, TASKS, RUNGS) for name in ("episodes", "success", "waypoints")}
+stage = arrays[mdp2.term_state("quantities.course", "stage")].torch
+advanced = arrays[mdp2.term_state("quantities.course", "advanced")].torch
+reached = zeros(N)
+trial = {name: zeros(A, TASKS, RUNGS) for name in ("episodes", "success", "waypoints")}
+success_rate = zeros(TASKS, RUNGS)
+length = zeros(N)
+actions = zeros(N, ACTIONS)
+smooth = zeros(N, ACTIONS)
+fresh = torch.ones(N, 1, dtype=torch.bool, device=DEVICE)
+# Of a frozen evaluation: the deadline of every world's episode, and the ends of the evaluation episodes on courses,
+# per task, segment and cause (at the goal, out of time, early).
+deadline = zeros(N)
+opening = torch.ones(N, dtype=torch.bool, device=DEVICE)
+ends = zeros(TASKS, WMAX + 1, 3)
+
+
+def command(done=None):
+    """Return the joint targets of the actions after a low-pass that starts anew with an episode."""
+    if done is not None:
+        fresh.copy_(done.unsqueeze(1))
+        return None
+    smooth.copy_(torch.where(fresh, actions, torch.lerp(smooth, actions, args.ema)))
+    fresh.fill_(False)
+    return smooth * SCALE
+
+
+goal_distance = torch.full((T,), torch.nan, device=DEVICE)
+goal_stage = torch.zeros(T, device=DEVICE)
+# A bank of states that course goal worlds reached on arriving at the waypoint before their goal (on top of a box),
+# and the worlds that start their next step from one: the intermediate states of Success Guided Sampling
+# (arXiv 2610.12465) taken from the policy's own arrivals rather than from clip frames.
+BANK = 4096
+bank_joint = torch.zeros(BANK, robot.data.joint_pos.torch.shape[1], device=DEVICE)
+bank_joint_vel = torch.zeros_like(bank_joint)
+bank_pose = torch.zeros(BANK, 7, device=DEVICE)
+bank_vel = torch.zeros(BANK, 6, device=DEVICE)
+bank_count = [0]
+bank_pending = torch.zeros(T, dtype=torch.bool, device=DEVICE)
+
+
+def rollout(obs):
+    """Collect a rollout: the training worlds explore and feed their learner, the evaluation worlds do neither."""
+    for _ in range(args.steps):
+        with torch.no_grad():
+            targets = teacher_actions(obs) if teacher else None
+            tracks = (meta["kind"][:T] == 1).float()
+            if expert is not None:
+                targets, tracks = expert.actor(expert.obs(obs["critic"][:T, :FULL])), torch.ones_like(tracks)
+            for a, ppo in enumerate(learners):
+                imitation = (targets[train[a]], tracks[train[a]]) if targets is not None else (None, None)
+                actions[train[a]] = ppo.act(obs["policy"][train[a]], obs["critic"][train[a]], *imitation)
+                actions[evals[a]] = ppo.policy(obs["policy"][evals[a]])
+        deadline.copy_(episode[:, 7])
+        obs, reward, terminated, truncated, _ = env.step(command())
+        # A world whose simulation diverged ends: keep what it held out of the learners.
+        obs = {name: torch.nan_to_num(value, posinf=0.0, neginf=0.0) for name, value in obs.items()}
+        reward = torch.nan_to_num(reward, posinf=0.0, neginf=0.0)
+        learned = reward
+        if style is not None:
+            # A goal world's transition since its last step, unless it reset in between, is rewarded by its style.
+            with torch.no_grad():
+                # A world that just reset stands on the tile of the episode it starts, not yet its own.
+                reset = (terminated | truncated)[:T]
+                pose = world_poses(torch.where(reset, meta["next_tile"][:T], meta["tile"][:T]))
+                transition = torch.cat([style_pose, pose], dim=-1)
+                valid = (meta["kind"][:T] == 0) & ~reset
+                learned = reward.clone()
+                styled = style.reward(transition) * valid
+                learned[:T] += args.style * env.step_dt * styled
+                style_seen.add_(torch.stack([styled.sum(), valid.sum()]))
+                style_fake.append(transition[valid])
+                style_pose.copy_(pose)
+        if args.progress:
+            # A goal world is rewarded each step by how much closer its root came to the goal (potential shaping). The
+            # goal is the clip's root at the goal frame on the world's own tile (``origin`` already holds the next
+            # episode's), or on a course the next waypoint, as the goal quantity has it; a world that just reset or
+            # reached a waypoint gets nothing this step, and measures from there.
+            reset = (terminated | truncated)[:T]
+            gap = episode[:T, 11]
+            frame = torch.where(
+                gap > 0, torch.minimum(episode[:T, 0] + gap * (stage[:T] + 1), episode[:T, 2]), episode[:T, 2]
+            )
+            goal = root_pose[frame.long(), :3] + tile_origin[meta["tile"][:T]]
+            distance = (goal - robot.data.root_link_pose_w.torch[:T, :3]).norm(dim=-1)
+            # A root moves at most about 0.1 m in a step; a larger change is a reset whose tile is not yet current.
+            gain = torch.nan_to_num(goal_distance - distance, nan=0.0)
+            gain = torch.where((gain.abs() > 0.15) | (stage[:T] != goal_stage), torch.zeros_like(gain), gain)
+            goal_stage.copy_(stage[:T])
+            learned = learned.clone()
+            learned[:T] += args.progress * gain * (meta["kind"][:T] == 0).float()
+            goal_distance.copy_(torch.where(reset, torch.nan, distance))
+        if args.bank:
+            data = robot.data
+            # Restore: a course goal world marked on its reset continues, one step into its episode, from a banked
+            # arrival on the waypoint before its goal; its course then heads for the goal.
+            ready = bank_pending & (meta["kind"][:T] == 0) & (episode[:T, 11] > 0) & (stage[:T] == 0)
+            if ready.any() and bank_count[0] >= 64:
+                worlds = ready.nonzero().flatten()
+                pick = torch.randint(0, min(bank_count[0], BANK), (len(worlds),), device=DEVICE)
+                pose = bank_pose[pick].clone()
+                pose[:, :3] += tile_origin[meta["tile"][worlds]]
+                robot.write_root_link_pose_to_sim_index(root_pose=pose, env_ids=worlds)
+                robot.write_root_velocity_to_sim_index(root_velocity=bank_vel[pick], env_ids=worlds)
+                robot.write_joint_state_to_sim_index(
+                    position=bank_joint[pick], velocity=bank_joint_vel[pick], env_ids=worlds
+                )
+                episode[worlds, 0] = episode[worlds, 2] - episode[worlds, 11]
+                goal_distance[worlds] = torch.nan
+            bank_pending.copy_((terminated | truncated)[:T] & (torch.rand(T, device=DEVICE) < args.bank))
+            # Record: course goal worlds that have just reached the waypoint before their goal (counted from their own
+            # start), on top of the box before the way down.
+            last = episode[:T, 0] + episode[:T, 11] * stage[:T] == episode[:T, 2] - episode[:T, 11]
+            arrived = (episode[:T, 11] > 0) & last & (advanced[:T] > 0) & (meta["kind"][:T] == 0)
+            if arrived.any():
+                worlds = arrived.nonzero().flatten()[:256]
+                slots = (bank_count[0] + torch.arange(len(worlds), device=DEVICE)) % BANK
+                bank_joint[slots] = data.joint_pos.torch[worlds]
+                bank_joint_vel[slots] = data.joint_vel.torch[worlds]
+                bank_pose[slots] = data.root_link_pose_w.torch[worlds, :7]
+                bank_pose[slots, :3] -= tile_origin[meta["tile"][worlds]]
+                bank_vel[slots] = data.root_com_vel_w.torch[worlds, :6]
+                bank_count[0] += len(worlds)
+        # A world out of time on its goal or waypoint; with --deadline_cost, a goal world's costs as an early end would.
+        expired = (terminated[:T] & (reward[:T] <= 10.0) & (length[:T] + 1.0 >= deadline[:T] - 1.0)).float()
+        if args.deadline_cost:
+            learned = learned.clone()
+            learned[:T] -= args.deadline_cost * expired * (meta["kind"][:T] == 0).float()
+        size = learned[:T].abs()
+        wild[0].add_((size > args.reward_clip).sum())
+        wild[1].copy_(torch.maximum(wild[1], size.max()))
+        learned = learned.clamp(-args.reward_clip, args.reward_clip)
+        for a, ppo in enumerate(learners):
+            ppo.record(learned[train[a]], terminated[train[a]], truncated[train[a]])
+
+        # An episode that reached its goal ends with the reward of the goal, which is 20.
+        done = terminated | truncated
+        length.add_(1.0)
+        success = (terminated & (reward > 10.0)).float()
+        index = arm[:T] * 2 + meta["kind"][:T]
+        stats["episodes"].view(-1).index_add_(0, index, done[:T].float())
+        stats["success"].view(-1).index_add_(0, index, success[:T])
+        stats["steps"].view(-1).index_add_(0, index, done[:T] * length[:T])
+        stats["lost"].view(-1).index_add_(0, index, terminated[:T].float())
+        kind = meta["kind"][:T]
+        flags = env.transition.termination_terms.torch[:T].float() * done[:T, None].float()
+        causes["terms"].index_add_(0, kind, flags)
+        within = torch.stack([length[:T] + 1.0 <= steps_ for steps_ in EARLY], dim=-1)
+        causes["early"].index_add_(0, kind, (terminated[:T, None] & within).float())
+        causes["expired"].index_add_(0, kind, expired)
+        index = (arm[T:] * TASKS + eval_task) * RUNGS + rung
+        # With --first_episode, an evaluation world counts its first episode only: later ones would favour the short.
+        counted = done[T:] & opening[T:] if args.first_episode else done[T:]
+        evaluation["episodes"].view(-1).index_add_(0, index, counted.float())
+        evaluation["success"].view(-1).index_add_(0, index, success[T:] * counted)
+        evaluation["waypoints"].view(-1).index_add_(0, index, counted * (reached[T:] + success[T:]))
+        trial["episodes"].view(-1).index_add_(0, index, done[T:].float())
+        trial["success"].view(-1).index_add_(0, index, success[T:])
+        trial["waypoints"].view(-1).index_add_(0, index, done[T:] * (reached[T:] + success[T:]))
+        if args.frozen:
+            # Where and how the evaluation episodes on courses end: on the segment after the waypoint they last
+            # reached, and at the goal, out of time, or early (a fall, or off the tile).
+            ended = counted & (stride[eval_task] > 0)
+            segment = (rung % (RUNGS - 1) + reached[T:].long()).clamp(max=WMAX)
+            timeout = truncated[T:] | (length[T:] >= deadline[T:] - 1.0)
+            cause = torch.where(success[T:] > 0, 0, torch.where(timeout, 1, 2))
+            index = ((eval_task * (WMAX + 1) + segment) * 3 + cause)[ended]
+            ends.view(-1).index_add_(0, index, torch.ones_like(index, dtype=ends.dtype))
+        if args.starts == "sgs":
+            sgs_record(done[:T], success[:T])
+        length.mul_(1.0 - done.float())
+        opening.logical_and_(~done)
+        reached.copy_(stage)
+        command(done)
+        start(done)
+        draw()
+    return obs
+
+
+def schedule(k):
+    """Set the shares of the worlds that track a clip for the next iteration."""
+    global base, progress
+    if args.schedule == "two_stage":
+        shares.fill_(1.0 if k < args.switch else args.share)
+    if k % args.interval:
+        return
+    # The success of every task from every rung, smoothed over the trials.
+    ended = trial["episodes"].sum(0)
+    rate = trial["success"].sum(0) / ended.clamp(min=1.0)
+    # A course counts the share of its waypoints reached from each rung, so that its worlds follow its progress
+    # before it succeeds as a whole.
+    if args.course_credit == "waypoints":
+        progress = trial["waypoints"].sum(0) / ended.clamp(min=1.0) / SEGMENTS
+        rate = torch.where((stride > 0)[:, None], progress, rate)
+    success_rate.copy_(torch.where(ended > 0.0, torch.lerp(success_rate, rate, args.smooth), success_rate))
+    if args.starts == "loss":
+        # An episode that fails from a rung where one from the next rung succeeds is lost between the two: the
+        # worlds that start on the clip start there, and a few everywhere.
+        on_clip = success_rate[:, : RUNGS - 1]
+        ahead = torch.cat([on_clip[:, 1:], torch.ones(TASKS, 1, device=DEVICE)], dim=1)
+        lost = (ahead - on_clip).clamp(min=0.0) + 0.1
+        stretch_shares.copy_(lost / lost.sum(1, keepdim=True))
+    if args.schedule == "progress":
+        # The share falls from one to its final value as the tracking worlds stop losing their clips.
+        tracked = 1.0 - (stats["lost"][:, 1].sum() / stats["episodes"][:, 1].sum().clamp(min=1.0)).item()
+        progress = min(max(progress + (args.move if tracked > 0.7 else -args.move), 0.0), 1.0)
+        shares.fill_(1.0 + progress * (args.share - 1.0))
+    if args.schedule == "credit":
+        # The learner with the larger share of tracking worlds is the first. The one whose evaluation worlds succeed
+        # more often gives the other its policy, and the share moves towards its own.
+        score = trial["success"].sum((1, 2)) / trial["episodes"].sum((1, 2)).clamp(min=1.0)
+        lead = (score[0] - score[1]).item()
+        if abs(lead) > args.margin:
+            winner, loser = (0, 1) if lead > 0.0 else (1, 0)
+            learners[loser].agent.load_state_dict(learners[winner].agent.state_dict())
+            for name in ("first", "second", "count", "lr"):
+                getattr(learners[loser], name).copy_(getattr(learners[winner], name))
+            base = min(max(base + (args.move if lead > 0.0 else -args.move), args.delta), 1.0 - args.delta)
+        shares[0], shares[1] = base + args.delta, base - args.delta
+        trials.append({"iteration": k, "score": score.tolist(), "base": base})
+    if args.schedule == "deficit" or args.allocation == "deficit":
+        # Tracking worlds are for what the policy cannot do from the frames of the clip, goal worlds for what it
+        # cannot do away from them: each kind gets worlds by the share of the evaluation worlds that still fail.
+        on_clip, away = 1.0 - success_rate[:, : RUNGS - 1].mean(1), 1.0 - success_rate[:, RUNGS - 1]
+        # What the goal worlds and the tracking worlds of a task are wanted for: what fails away from the clip, and
+        # what fails on it. With the gate, a kind of world counts only where it can teach: tracking worlds where
+        # the teacher succeeds, and goal worlds where the policy already succeeds from the frames of the clip. A
+        # tracker has no teacher: its worlds count where it already succeeds in part.
+        wanted = torch.stack([away, on_clip])
+        if args.gate:
+            wanted = torch.stack([(1.1 - on_clip) * away, (1.1 - on_clip if args.tracker else teachable) * on_clip])
+        # On a task without a clip only goal worlds remove failures, from the clip start as from displaced starts:
+        # they are wanted for both, where the policy succeeds in part.
+        fails = 0.5 * (on_clip + away)
+        wanted[0] = torch.where(goal_only, (1.1 - fails if args.gate else 1.0) * fails, wanted[0])
+        if args.allocation == "deficit":
+            # A task gets the worlds of a kind by its share of what they are wanted for, and a few besides.
+            floor = wanted + 0.05 * wanted.max(1, keepdim=True).values.clamp(min=1.0e-3)
+            task_shares.copy_(kind_seen * floor / (kind_seen * floor).sum(1, keepdim=True))
+    if args.schedule == "deficit":
+        goal_want, track_want = (kind_seen * wanted).sum(1).tolist()
+        base = max(track_want / (track_want + goal_want + 1.0e-6), args.floor)
+        shares.fill_(base)
+        count = seen.sum().item()
+        trials.append(
+            {
+                "iteration": k,
+                "on_clip": (seen * on_clip).sum().item() / count,
+                "away": (seen * away).sum().item() / count,
+                "base": base,
+            }
+        )
+    for value in trial.values():
+        value.zero_()
+
+
+print(
+    f"SETUP obs {obs['policy'].shape[1]} critic {obs['critic'].shape[1]} training worlds {T} evaluation worlds {E}"
+    f" clips {len(clips)}x{len(levels)} tasks {TASKS} learners {A} hand contact frames {HAND_SHARE:.2f}"
+    f" unsafe start frames {float(UNSAFE_FRAME.float().mean()):.2f}",
+    flush=True,
+)
+history, trials, progress = [], [], 0.0
+wp.synchronize()
+begin = time.perf_counter()
+for k in range(1, args.iterations + 1):
+    if late.any() and k == int(args.late_from * args.iterations) + 1:
+        # The late clips then take ``late_share`` of the worlds of each kind that they can have, the others the rest.
+        kind_seen = torch.stack([seen, seen & ~goal_only])
+        early, joined = (kind_seen & ~late).float(), (kind_seen & late).float()
+        has = (joined.sum(1, keepdim=True) > 0).float()
+        task_shares.copy_(early / early.sum(1, keepdim=True).clamp(min=1.0) * (1.0 - args.late_share * has)
+                          + joined / joined.sum(1, keepdim=True).clamp(min=1.0) * args.late_share)  # fmt: skip
+        print(f"LATE clips join at iteration {k}")
+    if expert is not None:
+        distill_weights(k)
+    obs = rollout(obs)
+    for a, ppo in enumerate(learners):
+        if args.frozen:
+            ppo.t = 0
+            continue
+        if args.kl_final is not None:
+            # Late updates move the policy less, so that its last checkpoints settle instead of swinging.
+            kl_begin, kl_end = (float(x) for x in args.kl_decay.split(","))
+            decayed = min(max((k / args.iterations - kl_begin) / (kl_end - kl_begin), 0.0), 1.0)
+            ppo.kl.fill_(args.kl * (args.kl_final / args.kl) ** decayed)
+        ppo.update(obs["policy"][train[a]], obs["critic"][train[a]])
+    if style is not None and not args.frozen:
+        # Early on, every training world may track: the discriminator learns once goal worlds give transitions.
+        fake = torch.cat(style_fake)
+        style_fake.clear()
+        if len(fake):
+            style.update(fake)
+
+    if k % args.log_interval == 0 or k == args.iterations:
+        wp.synchronize()
+        episodes = stats["episodes"].sum(0).clamp(min=1.0)
+        # The evaluation of a run is that of the learner whose evaluation worlds succeed most often.
+        rate = evaluation["success"].sum((1, 2)) / evaluation["episodes"].sum((1, 2)).clamp(min=1.0)
+        leader = int(rate.argmax())
+        by_rung = evaluation["success"][leader].sum(0) / evaluation["episodes"][leader].sum(0).clamp(min=1.0)
+        unseen = evaluation["success"][leader][~seen].sum(0) / evaluation["episodes"][leader][~seen].sum(0).clamp(
+            min=1.0
+        )
+        row = {
+            "iteration": k,
+            "samples_m": k * args.steps * T / 1.0e6,
+            "time": time.perf_counter() - begin,
+            "shares": shares.tolist(),
+            "share": shares.mean().item(),
+            "goal/success": (stats["success"][:, 0].sum() / episodes[0]).item(),
+            "goal/steps": (stats["steps"][:, 0].sum() / episodes[0]).item(),
+            "track/steps": (stats["steps"][:, 1].sum() / episodes[1]).item(),
+            "track/lost": (stats["lost"][:, 1].sum() / episodes[1]).item(),
+            "eval/rungs": by_rung.tolist(),
+            "eval/episodes": evaluation["episodes"][leader].tolist(),
+            "eval/tasks": (evaluation["success"][leader] / evaluation["episodes"][leader].clamp(min=1.0)).tolist(),
+            "eval/learners": rate.tolist(),
+            "eval/unseen": unseen.tolist(),
+            "eval/waypoints": (
+                evaluation["waypoints"][leader] / evaluation["episodes"][leader].clamp(min=1.0)
+            ).tolist(),
+            "task_shares": task_shares.tolist() if args.allocation == "deficit" else None,
+            "std": learners[leader].agent.log_std.exp().mean().item(),
+            # The largest KL, learning rate and gradient norm of the updates since the last row, and the returns.
+            "watch": learners[leader].watch.tolist(),
+            "returns": [learners[leader].agent.returns.mean.item(), learners[leader].agent.returns.var.sqrt().item()],
+            "wild": wild.tolist(),
+            "kl_target": learners[leader].kl.item(),
+        }
+        if style is not None:
+            # The discriminator's mean output on the clips and on the goal worlds, and the goal worlds' style reward.
+            row["style"] = {**style.log, "reward": (style_seen[0] / style_seen[1].clamp(min=1.0)).item()}
+            style_seen.zero_()
+        history.append(row)
+        rungs = " ".join(f"{value:.2f}" for value in row["eval/rungs"])
+        print(
+            f"LOG {k} {row['samples_m']:.0f}M {row['time']:.0f}s share {row['share']:.2f} track steps"
+            f" {row['track/steps']:.0f} lost {row['track/lost']:.2f} goal steps {row['goal/steps']:.0f} success"
+            f" {row['goal/success']:.2f} eval by rung {rungs} std {row['std']:.2f}"
+            + (
+                f" style D {row['style']['real']:.2f}/{row['style']['fake']:.2f} r {row['style']['reward']:.2f}"
+                if style
+                else ""
+            ),
+            flush=True,
+        )
+        # The share of each kind's episodes that each termination ended.
+        for kind_name, kind in (("goal", 0), ("track", 1)):
+            count = stats["episodes"][:, kind].sum().clamp(min=1.0)
+            shares_ = {name: (causes["terms"][kind, t] / count).item() for t, name in enumerate(terminations)}
+            shares_["expired"] = (causes["expired"][kind] / count).item()
+            for t, steps_ in enumerate(EARLY):
+                shares_[f"in{steps_}"] = (causes["early"][kind, t] / count).item()
+            row[f"{kind_name}/ends"] = shares_
+            print(f"  ends {kind_name}: " + " ".join(f"{n} {v:.2f}" for n, v in shares_.items() if v >= 0.005))
+        if args.starts == "sgs":
+            probability = sgs_weights().view(len(course_tasks), WMAX + 1)
+            row["sgs/by_slot"] = probability.sum(0).tolist()
+            filled = sgs_count.clamp(max=args.sgs_history)
+            row["sgs/success"] = (sgs_outcomes.sum(-1) / filled.clamp(min=1.0)).tolist()
+        # Many courses: their success from the first waypoint and the share of waypoints reached, by level.
+        if len(course_tasks) > 12:
+            for level in levels:
+                some = [t for t in course_tasks.tolist() if f" z{level} " in names[t]]
+                done_ = sum(row["eval/tasks"][t][0] for t in some) / max(len(some), 1)
+                part = sum(row["eval/waypoints"][t][0] / WAYPOINTS[t].item() for t in some) / max(len(some), 1)
+                print(f"  courses z{level}: success {done_:.2f} waypoints {part:.2f}")
+        for t in (stride > 0).nonzero().flatten().tolist() if len(course_tasks) <= 12 else []:
+            print(
+                f"  {names[t]}: success {row['eval/tasks'][t][0]:.2f} waypoints {row['eval/waypoints'][t][0]:.2f}"
+                f" of {WAYPOINTS[t].item()}, by start {' '.join(f'{v:.2f}' for v in row['eval/tasks'][t])}"
+            )
+        if args.out:
+            with open(args.out, "w") as file:
+                json.dump(
+                    {"args": vars(args), "tasks": names, "seen": seen.tolist(), "history": history, "trials": trials}
+                    | ({"ends": ends.tolist()} if args.frozen else {}),
+                    file,
+                )
+        if args.save:
+            torch.save(learners[0].agent.state_dict(), args.save)
+    # The schedule reads the statistics of the tracking worlds before a log row clears them.
+    schedule(k)
+    if k % args.log_interval == 0:
+        for value in (*stats.values(), *evaluation.values(), *causes.values(), wild):
+            value.zero_()
+        for ppo in learners:
+            ppo.watch.zero_()
+print(f"TRAIN {time.perf_counter() - begin:.1f} s, graphs {env.num_graphs}")
+if args.save:
+    torch.save(learners[0].agent.state_dict(), args.save)
+if args.video:
+    # The camera of a world looks at the middle of its tile from a fixed place: the evaluation worlds only.
+    def act(policy_obs):
+        actions[:T] = 0.0
+        actions[T:] = learners[0].policy(policy_obs[T:])
+        if args.playback:
+            # Put the robot on the frames of its clip, one per step and then the last in place of the simulation.
+            task = tasks[eval_task]
+            frame = (task[:, 1] + shown[0]).clamp(max=task[:, 3] - 1)
+            shown[0] += 1
+            pose = root_pose[frame].clone()
+            pose[:, :3] += origin[T:]
+            worlds = torch.arange(T, N, device=DEVICE)
+            robot.write_root_link_pose_to_sim_index(root_pose=pose, env_ids=worlds)
+            robot.write_root_velocity_to_sim_index(root_velocity=zeros(E, 6), env_ids=worlds)
+            joints = clip_joints[frame]
+            robot.write_joint_state_to_sim_index(position=joints, velocity=torch.zeros_like(joints), env_ids=worlds)
+            actions[T:] = 0.0
+        return command()
+
+    # The training worlds are not shown: they wait far from the tiles.
+    origin[:T, 0] += 1000.0
+    shown = [0]
+    clip_joints = arrays[mdp2.term_state(START, "clip_joint_pos")].torch
+
+    look_at = lambda: origin + torch.tensor([0.0, 0.0, 0.9], device=DEVICE)  # noqa: E731
+    if os.environ.get("DECK_FOLLOW"):  # Follow the robot instead of the course.
+        look_at = lambda: robot.data.root_link_pose_w.torch[:, :3]  # noqa: E731
+    record(env, act, args.video, args.video_steps, int(np.ceil(np.sqrt(N))), eye=(2.8, -3.4, 1.5), roots=look_at)
+if args.trace:
+    # The joints of the evaluation worlds at every step, with the clip of their task, to measure how they move.
+    data = robot.data
+    rows = {
+        name: []
+        for name in (
+            "joint_pos",
+            "joint_vel",
+            "target",
+            "effort",
+            "root",
+            "body",
+            "body_vel",
+            "done",
+            "stage",
+            "episode",
+            "contact",
+            "terms",
+            "obs",
+        )
+    }
+    contact_sensor = env.scene["contact_forces"]
+    obs = env.reset()[0]
+    with torch.no_grad():
+        for _ in range(args.video_steps):
+            actions[:T] = 0.0
+            actions[T:] = learners[0].policy(obs["policy"][T:])
+            if args.drive:
+                actions[T:] = teacher_actions(obs, slice(T, N))
+            obs, _, terminated, truncated, _ = env.step(command())
+            command(terminated | truncated)
+            rows["joint_pos"].append(data.joint_pos.torch[T:, moved].clone())
+            rows["joint_vel"].append(data.joint_vel.torch[T:, moved].clone())
+            rows["target"].append(data.joint_pos_target.torch[T:, moved].clone())
+            rows["root"].append(data.root_link_pose_w.torch[T:, :7].clone())
+            rows["body"].append(data.body_link_pose_w.torch[T:, :, :3].clone())
+            rows["body_vel"].append(data.body_link_vel_w.torch[T:, :, :3].clone())
+            rows["effort"].append(robot.actuators.applied_effort.torch[T:, moved].clone())
+            rows["done"].append((terminated | truncated)[T:].clone())
+            rows["terms"].append(env.transition.termination_terms.torch[T:].clone())
+            rows["obs"].append(obs["policy"][T:].clone())
+            rows["stage"].append(stage[T:].clone())
+            rows["episode"].append(episode[T:].clone())
+            # The largest contact force on each link over the step [N].
+            rows["contact"].append(contact_sensor.data.net_forces_w_history.torch[T:].norm(dim=-1).amax(1).clone())
+    table = arrays[mdp2.term_state(START, "clip_joint_pos")].torch
+    np.savez(
+        args.trace,
+        **{name: torch.stack(values).cpu().numpy() for name, values in rows.items()},
+        clip_joint_pos=table.cpu().numpy(),
+        tasks=tasks.cpu().numpy(),
+        rung=rung.cpu().numpy(),
+        eval_task=eval_task.cpu().numpy(),
+        origin=origin[T:].cpu().numpy(),
+        clip_root_pose=root_pose.cpu().numpy(),
+        moved=np.array(moved),
+        body_names=np.array(robot.body_names),
+        contact_names=np.array(contact_sensor.body_names),
+        joint_names=np.array([robot.joint_names[joint] for joint in moved]),
+        joint_pos_limits=data.joint_pos_limits.torch[0, moved].cpu().numpy(),
+        joint_vel_limits=data.joint_vel_limits.torch[0, moved].cpu().numpy(),
+        joint_effort_limits=data.joint_effort_limits.torch[0, moved].cpu().numpy(),
+        task_names=np.array(names),
+        term_names=np.array(terminations),
+        clip_body_pos=arrays[mdp2.term_state(START, "clip_body_pos")].torch.cpu().numpy(),
+        step_dt=env.step_dt,
+    )
+env.close()
