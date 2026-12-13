@@ -171,13 +171,14 @@ class PPO:
             self.agent.critic_obs.update(critic_obs)
         return self.agent.value(self.agent.critic_obs(critic_obs))
 
-    def act(self, obs, critic_obs=None, targets=None, target_weights=None):
+    def act(self, obs, critic_obs=None, targets=None, target_weights=None, *, update_stats=True):
         """Return exploring actions for ``obs``, and store the step."""
         agent, buffer, t = self.agent, self.buffer, self.t
         with torch.no_grad():
-            agent.obs.update(obs)
+            if update_stats:
+                agent.obs.update(obs)
             normalized = agent.obs(obs)
-            mean, value = agent.actor(normalized), self._value(normalized, critic_obs, update=True)
+            mean, value = agent.actor(normalized), self._value(normalized, critic_obs, update=update_stats)
             std = agent.log_std.exp()
             action = mean + std * torch.randn_like(mean)
             buffer["obs"][t], buffer["actions"][t], buffer["values"][t], buffer["means"][t] = obs, action, value, mean

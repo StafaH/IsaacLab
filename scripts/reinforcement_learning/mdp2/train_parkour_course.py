@@ -973,7 +973,9 @@ def rollout(obs):
                 targets, tracks = expert.actor(expert.obs(obs["critic"][:T, :FULL])), torch.ones_like(tracks)
             for a, ppo in enumerate(learners):
                 imitation = (targets[train[a]], tracks[train[a]]) if targets is not None else (None, None)
-                actions[train[a]] = ppo.act(obs["policy"][train[a]], obs["critic"][train[a]], *imitation)
+                actions[train[a]] = ppo.act(
+                    obs["policy"][train[a]], obs["critic"][train[a]], *imitation, update_stats=not args.frozen
+                )
                 actions[evals[a]] = ppo.policy(obs["policy"][evals[a]])
         deadline.copy_(episode[:, 7])
         obs, reward, terminated, truncated, _ = env.step(command())

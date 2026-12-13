@@ -16,7 +16,9 @@ run=(uv run --no-sync python "$(dirname "$0")/train_parkour_course.py"
     --clips 5 --levels 1.0 --holdout_clips "$(seq -s, 292 299)" --courses "238,$(seq -s, 260 299)"
     --goals up,down,updown --down_start top --segment 12 --deadline total --progress 2 --deadline_cost 30
     --teacher "$1/teacher_t_c5_top.pt")
-if [[ $3 != baseline ]]; then
+if [[ $3 == evaluate ]]; then
+    policy=$2.pt
+elif [[ $3 != baseline ]]; then
     "${run[@]}" --load "$1/c5_appr32_s0.pt" --seed "$5" --share "$3" --first_extra "$4" --bank 0.3 \
         --num_envs 4096 --eval_envs 352 --lr 0.0001 --max_lr 0.0003 --kl 0.03 --iterations "${UPDATES:-1000}" \
         --log_interval 100 --out "$2.json" --save "$2.pt"
