@@ -20,14 +20,15 @@ run=(uv run --no-sync python "$(dirname "$0")/train_parkour_course.py"
     --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --impact 0 --hard 1 --impact_limit 1500 --contact_grace 10
     --clips 5 --levels "${LEVEL:-1.0}" --holdout_clips "$(seq -s, "$holdout" "$last")" --courses "238,$(seq -s, "$first" "$last")"
     --goals up,down,updown --down_start top --segment 12 --deadline total --progress 2 --deadline_cost 30
-    --teacher "$1/teacher_t_c5_top.pt")
+    --teacher "${TEACHER:-$1/teacher_t_c5_top.pt}")
 if [[ $3 == evaluate ]]; then
     policy=$2.pt
 elif [[ $3 != baseline ]]; then
-    "${run[@]}" --load "$1/c5_appr32_s0.pt" --seed "$5" --share "$3" --first_extra "$4" --bank 0.3 \
-        --num_envs 4096 --eval_envs 352 --lr 0.0001 --max_lr 0.0003 --kl 0.03 --iterations "${UPDATES:-1000}" \
+    "${run[@]}" --load "${INITIAL:-$1/c5_appr32_s0.pt}" --seed "$5" --share "$3" --first_extra "$4" --bank 0.3 \
+        --num_envs 4096 --eval_envs "${TRAIN_EVAL_ENVS:-352}" --lr 0.0001 --max_lr 0.0003 --kl 0.03 --iterations "${UPDATES:-1000}" \
         --log_interval 100 --out "$2.json" --save "$2.pt"
     policy=$2.pt
+    if [[ ${TRAIN_ONLY:-0} == 1 ]]; then exit 0; fi
 else
     policy=$1/c5_appr32_s0.pt
 fi
