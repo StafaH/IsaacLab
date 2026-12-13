@@ -102,7 +102,11 @@ for index, clip in enumerate(clips):
             # One course per approach waypoint: ``approach_train`` or ``approach_test``.
             out_of_box = np.arctan2(*(start[:2] - centre)[::-1])
             kind = mode.split("_")[1]
-            if kind in APPROACH:
+            if kind == "audit":
+                # Independent of the original training (0) and validation (1) draws.
+                rng = np.random.default_rng(42)
+                variants = [(rng.uniform(-110, 110), rng.uniform(0.8, 1.8), rng.uniform(-180, 180)) for _ in range(40)]
+            elif kind in APPROACH:
                 variants = APPROACH[kind]
             else:
                 # ``approach_random32`` (or another count) draws that many: test sets use another seed.

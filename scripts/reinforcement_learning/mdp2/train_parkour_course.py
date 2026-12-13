@@ -241,7 +241,12 @@ parser.add_argument("--playback", action="store_true", help="Show the clips them
 parser.add_argument(
     "--trace", default=None, help="Path of an NPZ of the joints of the evaluation worlds under the final policy"
 )
+parser.add_argument(
+    "--lead_in", type=float, default=0.0, help="Signed approach offset along the reverse goal heading [m]"
+)
 args = parser.parse_args()
+if args.lead_in and (not args.frozen or args.actor != "full" or args.tracker):
+    parser.error("--lead_in requires frozen evaluation of a full goal policy")
 if not 0 <= args.first_extra <= 1 or (args.first_extra and args.starts == "sgs"):
     parser.error("--first_extra requires a probability in [0, 1] and uniform course waypoints")
 
@@ -963,10 +968,29 @@ bank_count = [0]
 bank_pending = torch.zeros(T, dtype=torch.bool, device=DEVICE)
 
 
+if args.lead_in:
+    goal_columns = next(item.columns for item in env.mdp.spec().observations["policy"] if item.name == "goal")
+    approach = WAYPOINTS[eval_task] == 4
+
+
+def evaluation_input(policy_obs):
+    """Guide entry along the waypoint heading without changing the course or its scoring."""
+    if not args.lead_in:
+        return policy_obs
+    result = policy_obs.clone()
+    goal = result[T:, goal_columns]
+    # Only the first leg of the four-leg approach courses. Fade to the actual target at the acceptance radius.
+    distance = goal[:, :2].norm(dim=1)
+    weight = ((distance - args.radius) / 0.8).clamp(0, 1) * approach * (stage[T:] == 0)
+    goal[:, :2].sub_(args.lead_in * weight[:, None] * goal[:, 3:5])
+    return result
+
+
 def rollout(obs):
     """Collect a rollout: the training worlds explore and feed their learner, the evaluation worlds do neither."""
     for _ in range(args.steps):
         with torch.no_grad():
+            eval_input = evaluation_input(obs["policy"])
             targets = teacher_actions(obs) if teacher else None
             tracks = (meta["kind"][:T] == 1).float()
             if expert is not None:
@@ -976,7 +1000,7 @@ def rollout(obs):
                 actions[train[a]] = ppo.act(
                     obs["policy"][train[a]], obs["critic"][train[a]], *imitation, update_stats=not args.frozen
                 )
-                actions[evals[a]] = ppo.policy(obs["policy"][evals[a]])
+                actions[evals[a]] = ppo.policy(eval_input[evals[a]])
         deadline.copy_(episode[:, 7])
         obs, reward, terminated, truncated, _ = env.step(command())
         # A world whose simulation diverged ends: keep what it held out of the learners.
@@ -1320,7 +1344,7 @@ if args.video:
     # The camera of a world looks at the middle of its tile from a fixed place: the evaluation worlds only.
     def act(policy_obs):
         actions[:T] = 0.0
-        actions[T:] = learners[0].policy(policy_obs[T:])
+        actions[T:] = learners[0].policy(evaluation_input(policy_obs)[T:])
         if args.playback:
             # Put the robot on the frames of its clip, one per step and then the last in place of the simulation.
             task = tasks[eval_task]
@@ -1371,7 +1395,7 @@ if args.trace:
     with torch.no_grad():
         for _ in range(args.video_steps):
             actions[:T] = 0.0
-            actions[T:] = learners[0].policy(obs["policy"][T:])
+            actions[T:] = learners[0].policy(evaluation_input(obs["policy"])[T:])
             if args.drive:
                 actions[T:] = teacher_actions(obs, slice(T, N))
             obs, _, terminated, truncated, _ = env.step(command())
