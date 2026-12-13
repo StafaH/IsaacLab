@@ -31,5 +31,7 @@ elif [[ $3 != baseline ]]; then
 else
     policy=$1/c5_appr32_s0.pt
 fi
+extra=()
+if [[ -n ${CLIMBER:-} ]]; then extra+=(--climber "$CLIMBER"); fi
 "${run[@]}" --load "$policy" --seed 91 --share 0 --num_envs 64 --eval_envs 2816 --ladder 0,4 \
-    --lead_in "${LEAD_IN:-0}" --first_episode --frozen --iterations 200 --log_interval 200 --out "${REPORT:-$2.eval.json}"
+    "${extra[@]}" --lead_in "${LEAD_IN:-0}" --first_episode --frozen --iterations 200 --log_interval 200 --out "${REPORT:-$2.eval.json}"
