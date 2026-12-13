@@ -110,6 +110,9 @@ parser.add_argument(
 )
 parser.add_argument("--goal_only_levels", default="", help="Levels without a clip: goal worlds from the first frame")
 parser.add_argument("--ladder", default="0,1,2,3,4,4,4,4", help="Rungs of the evaluation worlds of a task")
+parser.add_argument(
+    "--first_extra", type=float, default=0.0, help="Probability of replacing a uniform waypoint with the course start"
+)
 parser.add_argument("--away", type=float, default=0.5, help="Share of the goal worlds that start away from the clip")
 parser.add_argument("--offset", type=float, default=0.5, help="Largest distance of such a start along x and y [m]")
 parser.add_argument("--turn", type=float, default=0.5, help="Largest turn of such a start [rad]")
@@ -239,6 +242,8 @@ parser.add_argument(
     "--trace", default=None, help="Path of an NPZ of the joints of the evaluation worlds under the final policy"
 )
 args = parser.parse_args()
+if not 0 <= args.first_extra <= 1 or (args.first_extra and args.starts == "sgs"):
+    parser.error("--first_extra requires a probability in [0, 1] and uniform course waypoints")
 
 TASK, DEVICE = "Isaac-Parkour-G1-MDP2", "cuda:0"
 START = "events.start_episode"
@@ -618,6 +623,8 @@ def draw():
     frame = torch.where(away | goal_only[drawn], begin, frame)
     # A world on a course starts on any waypoint but the last, displaced only on the floor at the first.
     waypoint = (torch.rand(T, device=DEVICE) * WAYPOINTS[drawn]).long()
+    if args.first_extra:
+        waypoint = torch.where(torch.rand(T, device=DEVICE) < args.first_extra, 0, waypoint)
     on_course = stride[drawn] > 0
     frame = torch.where(on_course, course_start(drawn, waypoint), frame)
     away &= ~on_course | (waypoint == 0)
