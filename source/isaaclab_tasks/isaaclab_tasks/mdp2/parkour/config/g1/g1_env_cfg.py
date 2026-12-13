@@ -36,7 +36,7 @@ LEVELS = ("0.8", "0.9", "1.0", "1.1", "1.2")
 
 ROBOT_USD = os.environ.get("PARKOUR_ROBOT_USD")
 """A G1 to use in place of the one with hands, such as the one with rubber hemispheres of
-``parkour_work/make_g1_rubber.py``, which has 29 joints and 30 bodies."""
+``make_g1_rubber.py``, which has 29 joints and 30 bodies."""
 
 SIM_DT = float(os.environ.get("PARKOUR_SIM_DT", 0.005))
 DECIMATION = int(os.environ.get("PARKOUR_DECIMATION", 4))
