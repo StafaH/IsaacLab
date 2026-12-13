@@ -18,7 +18,7 @@ fi
 run=(uv run --no-sync python "$(dirname "$0")/train_parkour_course.py"
     --gains stiff --residual_rad 0.5 --ema 0.5 --damping 0.1 --hidden 512 256 128 --actor full --root_height world
     --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --impact 0 --hard 1 --impact_limit 1500 --contact_grace 10
-    --clips 5 --levels 1.0 --holdout_clips "$(seq -s, "$holdout" "$last")" --courses "238,$(seq -s, "$first" "$last")"
+    --clips 5 --levels "${LEVEL:-1.0}" --holdout_clips "$(seq -s, "$holdout" "$last")" --courses "238,$(seq -s, "$first" "$last")"
     --goals up,down,updown --down_start top --segment 12 --deadline total --progress 2 --deadline_cost 30
     --teacher "$1/teacher_t_c5_top.pt")
 if [[ $3 == evaluate ]]; then
