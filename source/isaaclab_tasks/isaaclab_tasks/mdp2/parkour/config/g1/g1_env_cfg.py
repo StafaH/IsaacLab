@@ -10,7 +10,7 @@ import math
 import os
 
 from isaaclab_experimental import mdp2
-from isaaclab_experimental.envs import MDP2RLEnvCfg
+from isaaclab_experimental.envs import MDP2RLEnvCfg, ResetStep, Stage
 from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg, NewtonCollisionPipelineCfg
 
 import isaaclab.sim as sim_utils
@@ -119,6 +119,11 @@ def g1_task(
     return replace(task, actions={"joint_pos": action})
 
 
+def _refresh_scan(env):
+    """Refresh terrain rays at the new pose before the first policy observation."""
+    env.scene.sensors["height_scanner"].update(0.0, force_recompute=True)
+
+
 @configclass
 class G1ParkourSceneCfg(G1TrackingSceneCfg):
     """A Unitree G1 on the boxes of the clips, with a scanner of the terrain height around its pelvis."""
@@ -190,3 +195,4 @@ class G1ParkourEnvCfg(MDP2RLEnvCfg):
     scene: G1ParkourSceneCfg = G1ParkourSceneCfg(num_envs=4096, env_spacing=4.0)
     task: mdp2.TaskCfg = g1_task()
     decimation: int = DECIMATION
+    reset_step: list[ResetStep | Stage] = [ResetStep.EVENTS, ResetStep.COMMIT, Stage(_refresh_scan)]
