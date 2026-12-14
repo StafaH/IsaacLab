@@ -186,6 +186,8 @@ def _unstable_support(
     episode_length: wp.array(dtype=wp.int32),
     supported_on_cube: bool,
     base_pose_w: wp.array(dtype=wp.transformf),
+    table_center: wp.vec3f,
+    table_size: wp.vec3f,
     size: float,
     after_steps: int,
 ) -> bool:
@@ -194,16 +196,44 @@ def _unstable_support(
     pose = object_pose_w[world]
     center = wp.transform_get_translation(pose)
     # All supported starts place the cube upright, with yaw as the only free axis.
-    up = wp.quat_rotate(wp.transform_get_rotation(pose), wp.vec3f(0.0, 0.0, 1.0))
+    rotation = wp.transform_get_rotation(pose)
+    up = wp.quat_rotate(rotation, wp.vec3f(0.0, 0.0, 1.0))
     if up[2] < 0.98:
         return True
     if supported_on_cube:
         offset = center - wp.transform_get_translation(base_pose_w[world])
         return wp.length(wp.vec2f(offset[0], offset[1])) > 0.025 or wp.abs(offset[2] - size) > 0.012
-    return wp.abs(center[2] - env_origins[world][2] - 0.5 * size) > 0.012
+    offset = center - env_origins[world] - table_center
+    x = wp.quat_rotate(rotation, wp.vec3f(1.0, 0.0, 0.0))
+    y = wp.quat_rotate(rotation, wp.vec3f(0.0, 1.0, 0.0))
+    for axis in range(2):
+        radius = 0.5 * size * (wp.abs(x[axis]) + wp.abs(y[axis]) + wp.abs(up[axis]))
+        if wp.abs(offset[axis]) + radius > 0.5 * table_size[axis] - 0.005:
+            return True
+    return wp.abs(offset[2] - 0.5 * (table_size[2] + size)) > 0.012
 
 
 unstable_support = mdp2.Term(warp=_unstable_support)
+
+
+@wp.func
+def _misaligned_pick(
+    world: int,
+    body_link_pose_w: wp.array2d(dtype=wp.transformf),
+    body_ids: wp.array(dtype=wp.int32),
+    object_pose_w: wp.array(dtype=wp.transformf),
+    episode_length: wp.array(dtype=wp.int32),
+    position: wp.vec3f,
+    after_steps: int,
+) -> bool:
+    if episode_length[world] < after_steps:
+        return False
+    pinch = wp.transform_point(body_link_pose_w[world, body_ids[0]], position)
+    delta = wp.transform_get_translation(object_pose_w[world]) - pinch
+    return wp.length(wp.vec2f(delta[0], delta[1])) > 0.05
+
+
+misaligned_pick = mdp2.Term(warp=_misaligned_pick)
 
 
 @wp.func
@@ -307,6 +337,19 @@ def stage(arm: tuple[float, ...], *, held: str | None = None, **placements: mdp2
         "hold": hold(joints),
     }
     grasp_check = None
+    pick_checks = {
+        f"aligned_{name}": mdp2.Termination(
+            misaligned_pick,
+            inputs={
+                **palm_inputs,
+                "object_pose_w": CUBES[name][0].root_link_pose_w,
+                "episode_length": mdp2.episode_length,
+            },
+            params={"position": PALM_TO_CUBE, "after_steps": SETTLE_STEPS - 1},
+        )
+        for name, event in placements.items()
+        if held is None and event.term is reset.place_under_tool
+    }
     if held is not None:
         entity = CUBES[held][0]
         events["held_cube"] = mdp2.Event(
@@ -340,6 +383,7 @@ def stage(arm: tuple[float, ...], *, held: str | None = None, **placements: mdp2
             }
         },
         terminations={
+            **pick_checks,
             **{
                 f"support_{name}": mdp2.Termination(
                     unstable_support,
@@ -351,6 +395,8 @@ def stage(arm: tuple[float, ...], *, held: str | None = None, **placements: mdp2
                     },
                     params={
                         "supported_on_cube": "support_pose_w" in event.inputs,
+                        "table_center": STACK_SCENE.table.init_state.pos,
+                        "table_size": STACK_SCENE.table.spawn.size,
                         "size": SIZE,
                         "after_steps": SETTLE_STEPS - 1,
                     },
