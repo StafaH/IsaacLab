@@ -5,18 +5,22 @@
 
 """Stack three 80 mm cubes with the Kuka Allegro hand."""
 
+import torch
 import warp as wp
 from isaaclab_experimental import mdp2
+from isaaclab_experimental.envs import MDP2RLEnvCfg
+from isaaclab_experimental.mdp2 import mdp
 from isaaclab_experimental.mdp2.eager import TermContext
 from isaaclab_newton.sim.schemas import MujocoRigidBodyCfg
 
 from isaaclab.assets import ArticulationCfg, RigidObjectCfg
+from isaaclab.envs.reset import BetaSamplingScoreCfg, ResetStateSamplerCfg
 from isaaclab.utils import configclass, replace
 
 from isaaclab_tasks.utils import PresetCfg
 
 from isaaclab_tasks_experimental.mdp2.lift.config.kuka_allegro.kuka_allegro_env_cfg import KukaAllegroLiftSceneCfg
-from isaaclab_tasks_experimental.mdp2.lift.lift_env_cfg import DECIMATION, LIFT_TASK, SIM_DT, LiftPhysicsCfg
+from isaaclab_tasks_experimental.mdp2.lift.lift_env_cfg import DECIMATION, SIM_DT, LiftPhysicsCfg
 
 from ... import mdp as stack
 from ... import reset
@@ -24,13 +28,13 @@ from ..franka.franka_env_cfg import (
     CUBES,
     POSES,
     STACK,
+    STATE,
     VELOCITIES,
     FrankaStackEnvCfg,
     FrankaStackSceneCfg,
     hold,
     on_cube,
     on_table,
-    reset_bank,
     robot,
     scene,
 )
@@ -47,13 +51,53 @@ OPEN = (0.43956, 0.78419, 0.89264, 0.41537, 1.55075, 0.27815, 0.30009, 0.56973)
 GRASP = (0.35525, 0.77117, 0.91405, 0.43980, 1.55075, 0.25826, 0.28457, 0.63489)
 PRELOAD = (0.34682, 0.76987, 0.91619, 0.44225, 1.55075, 0.25627, 0.28302, 0.64141)
 PREGRASP = (-0.08533, -0.48201, 0.23100, 2.05557, -0.18292, -0.62294, 2.62545)
+# The calibrated pinch center is 50 mm above the table at this posture.
+NEAR_PICK = (-0.07270, -0.52854, 0.21680, 2.06193, -0.20103, -0.57110, 2.63976)
+LIFTED = (-0.10336, -0.41554, 0.25126, 2.04648, -0.15747, -0.69700, 2.60500)
 PREPLACE = (-0.12911, -0.31703, 0.27674, 2.01871, -0.11646, -0.82014, 2.56989)
 TOP_PREPLACE = (-0.15544, -0.18251, 0.29636, 1.93771, -0.06149, -1.03035, 2.52376)
+STATES_PER_STAGE = 128
+STATES_PER_WORLD_PER_STAGE = 8
+SETTLE_STEPS = 30
 
 joints = robot.joints(".*")
 pinch_joints = robot.joints("(index|thumb)_joint_.*")
 palm = robot.bodies("palm_link")
 hand = robot.bodies("palm_link", "(index|middle|ring|thumb)_biotac_tip")
+RESET_OUTPUTS = {**STATE, "joint_pos_target": robot.joint_pos_target}
+
+
+@wp.func
+def _joint_target_delta(
+    world: int,
+    action: wp.array2d(dtype=float),
+    joint_pos: wp.array2d(dtype=float),
+    joint_pos_target: wp.array2d(dtype=float),
+    joint_ids: wp.array(dtype=wp.int32),
+    soft_joint_pos_limits: wp.array2d(dtype=wp.vec2f),
+) -> None:
+    for i in range(joint_ids.shape[0]):
+        joint = joint_ids[i]
+        limits = soft_joint_pos_limits[world, joint]
+        position = joint_pos[world, joint]
+        # Bound stored target error so a joint in contact cannot wind up.
+        target = joint_pos_target[world, joint] + 0.1 * wp.clamp(action[world, i], -1.0, 1.0)
+        target = wp.clamp(target, position - 0.2, position + 0.2)
+        joint_pos_target[world, joint] = wp.clamp(target, limits[0], limits[1])
+
+
+ACTIONS = {
+    "joint_pos": mdp2.Action(
+        mdp2.Term(warp=_joint_target_delta, shape=("worlds", "joint_ids")),
+        inputs={
+            "joint_pos": robot.joint_pos,
+            "joint_ids": joints,
+            "soft_joint_pos_limits": robot.soft_joint_pos_limits,
+        },
+        outputs={"joint_pos_target": robot.joint_pos_target},
+        rate=mdp2.ActionRate.CONTROL,
+    )
+}
 
 
 def posture(arm: tuple[float, ...], pinch: tuple[float, ...]) -> dict[str, float]:
@@ -132,6 +176,44 @@ def _lost_grasp(
 
 
 lost_grasp = mdp2.Term(warp=_lost_grasp)
+
+
+@wp.func
+def _unstable_support(
+    world: int,
+    object_pose_w: wp.array(dtype=wp.transformf),
+    env_origins: wp.array(dtype=wp.vec3f),
+    episode_length: wp.array(dtype=wp.int32),
+    supported_on_cube: bool,
+    base_pose_w: wp.array(dtype=wp.transformf),
+    size: float,
+    after_steps: int,
+) -> bool:
+    if episode_length[world] < after_steps:
+        return False
+    pose = object_pose_w[world]
+    center = wp.transform_get_translation(pose)
+    # All supported starts place the cube upright, with yaw as the only free axis.
+    up = wp.quat_rotate(wp.transform_get_rotation(pose), wp.vec3f(0.0, 0.0, 1.0))
+    if up[2] < 0.98:
+        return True
+    if supported_on_cube:
+        offset = center - wp.transform_get_translation(base_pose_w[world])
+        return wp.length(wp.vec2f(offset[0], offset[1])) > 0.025 or wp.abs(offset[2] - size) > 0.012
+    return wp.abs(center[2] - env_origins[world][2] - 0.5 * size) > 0.012
+
+
+unstable_support = mdp2.Term(warp=_unstable_support)
+
+
+@wp.func
+def _layout_xy(
+    world: int, axis: int, object_pose_w: wp.array(dtype=wp.transformf), env_origins: wp.array(dtype=wp.vec3f)
+) -> float:
+    return (wp.transform_get_translation(object_pose_w[world]) - env_origins[world])[axis]
+
+
+layout_xy = mdp2.Term(warp=_layout_xy, shape=("worlds", 2))
 
 
 def large_cube(cfg: RigidObjectCfg) -> RigidObjectCfg:
@@ -216,7 +298,10 @@ def stage(arm: tuple[float, ...], *, held: str | None = None, **placements: mdp2
             reset_posture,
             inputs={"joint_ids": joints, "soft_joint_pos_limits": robot.soft_joint_pos_limits},
             outputs={"joint_pos": robot.joint_pos, "joint_vel": robot.joint_vel},
-            params={"joint_positions": posture(arm, GRASP if held else OPEN), "spread": 0.0 if held else 0.025},
+            params={
+                "joint_positions": posture(arm, GRASP if held else OPEN),
+                "spread": 0.0 if held else (0.008 if arm == NEAR_PICK else 0.025),
+            },
         ),
         **placements,
         "hold": hold(joints),
@@ -242,14 +327,42 @@ def stage(arm: tuple[float, ...], *, held: str | None = None, **placements: mdp2
             params={"position": PALM_TO_CUBE},
         )
     return mdp2.TaskCfg(
+        actions=ACTIONS,
         events=events,
+        observations={
+            "descriptor": {
+                name: mdp2.Observation(
+                    layout_xy,
+                    inputs={"object_pose_w": CUBES[name][0].root_link_pose_w, "env_origins": scene.env_origins},
+                )
+                for name, placement in placements.items()
+                if "support_pose_w" not in placement.inputs
+            }
+        },
         terminations={
+            **{
+                f"support_{name}": mdp2.Termination(
+                    unstable_support,
+                    inputs={
+                        "object_pose_w": CUBES[name][0].root_link_pose_w,
+                        "base_pose_w": CUBES["cube_1"][0].root_link_pose_w,
+                        "env_origins": scene.env_origins,
+                        "episode_length": mdp2.episode_length,
+                    },
+                    params={
+                        "supported_on_cube": "support_pose_w" in event.inputs,
+                        "size": SIZE,
+                        "after_steps": SETTLE_STEPS - 1,
+                    },
+                )
+                for name, event in placements.items()
+            },
             "crowded": mdp2.Termination(reset.cubes_crowded, inputs=POSES, params={"min_distance": 0.12, "size": SIZE}),
             "lost_grasp": grasp_check,
             "moving": mdp2.Termination(
                 reset.moving,
                 inputs={**VELOCITIES, "joint_vel": robot.joint_vel, "episode_length": mdp2.episode_length},
-                params={"max_speed": 0.04, "max_joint_speed": 0.5 if held else 0.1, "after_steps": 7},
+                params={"max_speed": 0.04, "max_joint_speed": 0.5 if held else 0.1, "after_steps": SETTLE_STEPS - 1},
             ),
         },
     )
@@ -260,17 +373,109 @@ GENERATORS = {
     "approach_2": stage(
         PREGRASP, cube_1=table_cube("cube_1"), cube_2=below_palm("cube_2", 0.025), cube_3=table_cube("cube_3")
     ),
+    "pick_2": stage(
+        NEAR_PICK, cube_1=table_cube("cube_1"), cube_2=below_palm("cube_2", 0.008), cube_3=table_cube("cube_3")
+    ),
+    "carry_2": stage(LIFTED, held="cube_2", cube_1=table_cube("cube_1"), cube_3=table_cube("cube_3")),
     "place_2": stage(PREPLACE, held="cube_2", cube_1=below_palm("cube_1", 0.012), cube_3=table_cube("cube_3")),
     "approach_3": stage(
         PREGRASP, cube_1=table_cube("cube_1"), cube_2=support_cube("cube_2"), cube_3=below_palm("cube_3", 0.025)
     ),
+    "pick_3": stage(
+        NEAR_PICK, cube_1=table_cube("cube_1"), cube_2=support_cube("cube_2"), cube_3=below_palm("cube_3", 0.008)
+    ),
+    "carry_3": stage(TOP_PREPLACE, held="cube_3", cube_1=table_cube("cube_1"), cube_2=support_cube("cube_2")),
     "place_3": stage(TOP_PREPLACE, held="cube_3", cube_1=below_palm("cube_1", 0.012), cube_2=support_cube("cube_2")),
 }
+
+
+def _stage_source(generator: mdp2.TaskCfg, num_states: int = STATES_PER_STAGE) -> mdp.FromTask:
+    return mdp.FromTask(generator, num_states=num_states, steps=SETTLE_STEPS, max_rolls=2000)
+
+
+def _initial_states(ctx: TermContext, groups: torch.Tensor | None) -> dict[str, torch.Tensor]:
+    """Give every world the same stage mix, with a rotating subset of the vetted shared candidates."""
+    assert groups is not None
+    source = mdp.FromSources([_stage_source(generator) for generator in GENERATORS.values()])
+    states = source(ctx, None)
+    stage_offsets = torch.arange(len(GENERATORS), device=groups.device) * STATES_PER_STAGE
+    slots = torch.arange(STATES_PER_WORLD_PER_STAGE, device=groups.device) * (
+        STATES_PER_STAGE // STATES_PER_WORLD_PER_STAGE
+    )
+    rows = stage_offsets[None, :, None] + (groups[:, None, None] + slots) % STATES_PER_STAGE
+    return {name: value[rows.flatten(1)] for name, value in states.items()}
+
+
+@wp.func
+def _recordable(
+    world: int,
+    cube_2_pose_w: wp.array(dtype=wp.transformf),
+    cube_3_pose_w: wp.array(dtype=wp.transformf),
+    cube_1_vel_w: wp.array(dtype=wp.spatial_vectorf),
+    cube_2_vel_w: wp.array(dtype=wp.spatial_vectorf),
+    cube_3_vel_w: wp.array(dtype=wp.spatial_vectorf),
+    env_origins: wp.array(dtype=wp.vec3f),
+    body_link_pose_w: wp.array2d(dtype=wp.transformf),
+    body_ids: wp.array(dtype=wp.int32),
+    placed: wp.array(dtype=float),
+    episode_length: wp.array(dtype=wp.int32),
+    position: wp.vec3f,
+) -> float:
+    if episode_length[world] < 5 or placed[world] >= 2.0:
+        return 0.0
+    if (
+        wp.length(wp.spatial_top(cube_1_vel_w[world])) > 0.08
+        or wp.length(wp.spatial_top(cube_2_vel_w[world])) > 0.08
+        or wp.length(wp.spatial_top(cube_3_vel_w[world])) > 0.08
+    ):
+        return 0.0
+    pair = placed[world] >= 1.0
+    active = cube_2_pose_w[world]
+    if pair:
+        active = cube_3_pose_w[world]
+    center = wp.transform_get_translation(active)
+    pinch = wp.transform_point(body_link_pose_w[world, body_ids[0]], position)
+    # A settled first pair or a cube lifted clear of the table while held near the pinch.
+    lifted = center[2] - env_origins[world][2] > 0.07 and wp.length(center - pinch) < 0.025
+    released_pair = pair and wp.length(wp.transform_get_translation(cube_2_pose_w[world]) - pinch) > 0.08
+    return wp.where(lifted or released_pair, 1.0, 0.0)
+
+
+def _table_bank(num_states: int = STATES_PER_STAGE) -> mdp2.Event:
+    return mdp2.Event(
+        mdp.reset_to_states,
+        inputs={"env_origins": scene.env_origins},
+        outputs=RESET_OUTPUTS,
+        params={"source": _stage_source(GENERATORS["table"], num_states), "shared": True},
+    )
+
+
+def _training_bank() -> mdp2.Event:
+    return mdp2.Event(
+        mdp.reset_to_states,
+        inputs={
+            "succeeded": mdp2.progress.done,
+            "terminated": mdp2.terminated,
+            "time_out": mdp2.time_out,
+            "record_if": mdp2.quantities.recordable_start,
+            "env_origins": scene.env_origins,
+        },
+        outputs=RESET_OUTPUTS,
+        params={
+            "source": _initial_states,
+            "sampler": ResetStateSamplerCfg(
+                history_length=20, scores=[BetaSamplingScoreCfg(target=0.3, kappa=2.0)], uniform_weight=0.15
+            ),
+            "default_reset_probability": 0.25,
+            "record": mdp.RecordVisited(num_states=8, probability=0.03, successful_episodes_only=True),
+        },
+    )
+
 
 STACK_POLICY = FRANKA_TASK.observations["policy"]
 TASK = replace(
     FRANKA_TASK,
-    actions=LIFT_TASK.actions,
+    actions=ACTIONS,
     quantities={
         "placed": replace(
             FRANKA_TASK.quantities["placed"], params={"size": SIZE, "xy_tolerance": 0.025, "z_tolerance": 0.012}
@@ -291,6 +496,20 @@ TASK = replace(
             FRANKA_TASK.quantities["abnormal_robot"],
             inputs={"joint_vel": robot.joint_vel, "joint_vel_limits": robot.soft_joint_vel_limits, "joint_ids": joints},
         ),
+        "recordable_start": mdp2.Quantity(
+            mdp2.Term(warp=_recordable),
+            inputs={
+                "cube_2_pose_w": POSES["cube_2_pose_w"],
+                "cube_3_pose_w": POSES["cube_3_pose_w"],
+                **VELOCITIES,
+                "env_origins": scene.env_origins,
+                "body_link_pose_w": robot.body_link_pose_w,
+                "body_ids": palm,
+                "placed": mdp2.quantities.placed,
+                "episode_length": mdp2.episode_length,
+            },
+            params={"position": PALM_TO_CUBE},
+        ),
     },
     observations={
         "policy": {
@@ -301,6 +520,9 @@ TASK = replace(
             },
             "joint_pos": replace(STACK_POLICY["joint_pos"], inputs={"joint_pos": robot.joint_pos, "joint_ids": joints}),
             "joint_vel": replace(STACK_POLICY["joint_vel"], inputs={"joint_vel": robot.joint_vel, "joint_ids": joints}),
+            "joint_target": mdp2.Observation(
+                mdp.joint_pos, inputs={"joint_pos": robot.joint_pos_target, "joint_ids": joints}
+            ),
             "hand_pose_b": replace(
                 STACK_POLICY["hand_pose_b"], inputs={**STACK_POLICY["hand_pose_b"].inputs, "body_ids": hand}
             ),
@@ -317,15 +539,20 @@ TASK = replace(
             FRANKA_TASK.rewards["joint_vel"], inputs={"joint_vel": robot.joint_vel, "joint_ids": joints}
         ),
     },
-    events={"reset": reset_bank(GENERATORS, num_states=128)},
+    events={"table": _table_bank(), "reset": _training_bank()},
 )
 
 
 @configclass
-class KukaAllegroStackEnvCfg(FrankaStackEnvCfg):
+class KukaAllegroStackEnvCfg(MDP2RLEnvCfg):
     """State-based three-cube stack using all Kuka Allegro joints and a native reset bank."""
 
     scene: KukaAllegroStackSceneCfg = KukaAllegroStackSceneCfg(num_envs=4096, env_spacing=3.0)
     sim = replace(FrankaStackEnvCfg().sim, dt=SIM_DT, render_interval=DECIMATION, physics=KukaAllegroStackPhysicsCfg())
     decimation: int = DECIMATION
     task: mdp2.TaskCfg = TASK
+
+    def play_mode(self) -> None:
+        super().play_mode()
+        self.scene.num_envs = 16
+        self.task = replace(self.task, events={"reset": _table_bank(num_states=32)})
