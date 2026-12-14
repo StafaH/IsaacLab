@@ -77,6 +77,7 @@ parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--iterations", type=int, default=4000)
 parser.add_argument("--share", type=float, default=0.5, help="Share of the training worlds that track a clip")
 parser.add_argument("--schedule", default="fixed", choices=["fixed", "two_stage", "progress", "credit", "deficit"])
+parser.add_argument("--replay_allocation", help="Replay a different seed's joint allocation log, without feedback")
 parser.add_argument("--switch", type=int, default=500, help="Iteration at which two_stage starts the goal worlds")
 parser.add_argument("--interval", type=int, default=100, help="Iterations between changes of the share")
 parser.add_argument("--delta", type=float, default=0.15, help="Distance of the shares of the two trial learners")
@@ -87,7 +88,10 @@ parser.add_argument("--allocation", default="uniform", choices=["uniform", "defi
 parser.add_argument("--smooth", type=float, default=0.5, help="Weight of the last trial in the success of a task")
 parser.add_argument("--gate", action="store_true", help="Give a kind of world to a task only when it can teach it")
 parser.add_argument(
-    "--starts", default="uniform", choices=["uniform", "loss", "sgs"], help="Frames and waypoints that worlds start on"
+    "--starts",
+    default="uniform",
+    choices=["uniform", "loss", "sgs", "frontier"],
+    help="Frames and waypoints that worlds start on",
 )
 parser.add_argument("--sgs_history", type=int, default=100, help="Outcomes that a start of a course keeps")
 parser.add_argument("--sgs_target", type=float, default=0.66, help="Success at which SGS draws a start most")
@@ -250,7 +254,7 @@ if args.climber and (not args.frozen or args.actor != "full" or args.tracker or 
     parser.error("--climber requires a single frozen full goal policy")
 if args.lead_in and (not args.frozen or args.actor != "full" or args.tracker):
     parser.error("--lead_in requires frozen evaluation of a full goal policy")
-if not 0 <= args.first_extra <= 1 or (args.first_extra and args.starts == "sgs"):
+if not 0 <= args.first_extra <= 1 or (args.first_extra and args.starts in ("sgs", "frontier")):
     parser.error("--first_extra requires a probability in [0, 1] and uniform course waypoints")
 
 TASK, DEVICE = "Isaac-Parkour-G1-MDP2", "cuda:0"
@@ -506,13 +510,23 @@ if args.teacher_log:
 # is the waypoint, or WMAX for the displaced first. Each keeps its last outcomes, whether the world finished the
 # course; a start without any counts as one at the target success, so that each is tried early on.
 course_tasks = (stride > 0).nonzero().flatten()
-WMAX = int(WAYPOINTS[course_tasks].max().item()) if len(course_tasks) else 0
+WMAX = int(WAYPOINTS[course_tasks].max().item()) if len(course_tasks) else 1
 slots = torch.arange(WMAX + 1, device=DEVICE)
 sgs_valid = ((slots[None] < WAYPOINTS[course_tasks, None]) | (slots[None] == WMAX)) & seen[course_tasks, None]
 sgs_outcomes = torch.zeros(len(course_tasks), WMAX + 1, args.sgs_history, device=DEVICE)
 sgs_count = torch.zeros(len(course_tasks), WMAX + 1, device=DEVICE)
 # The start of every world's running and next episode on a course, as an index into the flat starts, or -1.
 sgs_next, sgs_running = (torch.full((T,), -1, dtype=torch.long, device=DEVICE) for _ in range(2))
+
+
+# Conditional on a course, prioritize starts where reaching the next waypoint is uncertain.
+# A prior of one pass and one failure keeps unvisited starts eligible.
+if args.starts == "frontier":
+    valid_start = torch.arange(WMAX, device=DEVICE)[None] < WAYPOINTS[:, None]
+    start_weights = valid_start.float()
+    start_counts = zeros(2, TASKS * WMAX)
+    initial_slot = torch.zeros(T, dtype=torch.long, device=DEVICE)
+    pending_slot = torch.zeros_like(initial_slot)
 
 
 def sgs_weights():
@@ -537,7 +551,10 @@ def sgs_record(worlds, success):
 
 # Of every world: the kind of its running episode and of its next one. Kind 1 tracks a clip, kind 0 reaches a goal.
 # The training worlds come first, a block per learner, then the evaluation worlds, a block per learner.
-meta = {name: torch.zeros(N, dtype=torch.long, device=DEVICE) for name in ("kind", "next_kind", "tile", "next_tile")}
+meta = {
+    name: torch.zeros(N, dtype=torch.long, device=DEVICE)
+    for name in ("kind", "next_kind", "tile", "next_tile", "task", "next_task")
+}
 arm = torch.cat([torch.arange(T, device=DEVICE) // TA, torch.arange(E, device=DEVICE) // EA])
 train = [slice(a * TA, (a + 1) * TA) for a in range(A)]
 evals = [slice(T + a * EA, T + (a + 1) * EA) for a in range(A)]
@@ -549,10 +566,39 @@ if args.frozen and EA % (TASKS * len(ladder)):
     parser.error(f"Balanced frozen evaluation requires --eval_envs in multiples of {A * TASKS * len(ladder)}.")
 slot = torch.arange(E, device=DEVICE) % EA
 rung, eval_task = ladder[slot % len(ladder)], (slot // len(ladder)) % TASKS
-base = {"credit": 1.0 - args.delta, "fixed": args.share, "deficit": 1.0 if args.gate else 0.5}.get(args.schedule, 1.0)
+base = {"credit": 1.0 - args.delta, "fixed": args.share, "deficit": args.share}.get(args.schedule, 1.0)
 shares = torch.full((A,), base, device=DEVICE)
 if args.schedule == "credit":
     shares[0], shares[1] = base + args.delta, base - args.delta
+# A reset probability and the resulting fraction of transitions differ when episode lengths vary.
+transition_counts = torch.zeros((2, TASKS), dtype=torch.long, device=DEVICE)
+replay = {}
+if args.replay_allocation:
+    with open(args.replay_allocation) as file:
+        donor = json.load(file)
+    config = donor["args"]
+    if (args.schedule, args.allocation, args.starts) != ("fixed", "uniform", "uniform") or args.late_clips:
+        parser.error("Replay requires fixed, uniform sampling without a late curriculum")
+    if config["seed"] == args.seed or donor["tasks"] != names or donor["seen"] != seen.tolist():
+        parser.error("Replay requires another seed with identical tasks and train split")
+    if config["schedule"] != "deficit" or config["allocation"] != "deficit" or config["starts"] != "uniform":
+        parser.error("Replay requires a joint deficit run with uniform starts")
+    for key in ("num_envs", "steps", "iterations", "interval", "log_interval"):
+        if config[key] != getattr(args, key):
+            parser.error(f"Mismatched replay setting {key}")
+    if args.interval != args.log_interval or args.iterations % args.interval:
+        parser.error("Replay needs one complete log row per allocation interval")
+    for row in donor["history"]:
+        weights = torch.tensor(row["task_shares"], device=DEVICE)
+        if weights.shape != task_shares.shape or not (weights >= 0).all() or weights[~kind_seen].any():
+            parser.error("Invalid replay task weights")
+        if not torch.allclose(weights.sum(1), torch.ones(2, device=DEVICE)) or not 0 <= row["share"] <= 1:
+            parser.error("Invalid replay probabilities")
+        replay[row["iteration"] - args.interval] = (row["share"], weights)
+    if sorted(replay) != list(range(0, args.iterations, args.interval)):
+        parser.error("Incomplete replay history")
+    shares.fill_(replay[0][0])
+    task_shares.copy_(replay[0][1])
 gamma = zeros(T)
 offset_range = torch.tensor([args.offset, args.offset, args.turn], device=DEVICE)
 
@@ -614,7 +660,7 @@ def draw():
     task = tasks[drawn]
     begin, goal = task[:, 1], task[:, 2]
     way = torch.rand(T, device=DEVICE)
-    if args.starts == "loss":
+    if args.starts in ("loss", "frontier"):
         # A stretch of the way to the goal, drawn by the episodes that it loses, and a frame in it.
         stretch = torch.multinomial(stretch_shares[drawn], 1).squeeze(1)
         way = (stretch + way) / (RUNGS - 1)
@@ -631,6 +677,9 @@ def draw():
     frame = torch.where(away | goal_only[drawn], begin, frame)
     # A world on a course starts on any waypoint but the last, displaced only on the floor at the first.
     waypoint = (torch.rand(T, device=DEVICE) * WAYPOINTS[drawn]).long()
+    if args.starts == "frontier":
+        waypoint = torch.multinomial(start_weights[drawn], 1).squeeze(1)
+        pending_slot.copy_(drawn * WMAX + waypoint)
     if args.first_extra:
         waypoint = torch.where(torch.rand(T, device=DEVICE) < args.first_extra, 0, waypoint)
     on_course = stride[drawn] > 0
@@ -650,6 +699,7 @@ def draw():
     offset = away[:, None] * (2.0 * torch.rand(T, 3, device=DEVICE) - 1.0) * offset_range
     pending[:T] = write_episodes(task, frame, kind.float(), offset, drawn)
     origin[:T] = tile_origin[task[:, 0]]
+    meta["next_task"][:T] = drawn
     meta["next_kind"][:T] = kind
     meta["next_tile"][:T] = task[:, 0]
 
@@ -669,8 +719,11 @@ def draw():
 
 def start(worlds):
     """Give the worlds in the mask ``worlds``, which just reset, the rewards of the kind of their new episode."""
+    meta["task"].copy_(torch.where(worlds, meta["next_task"], meta["task"]))
     meta["kind"].copy_(torch.where(worlds, meta["next_kind"], meta["kind"]))
     meta["tile"].copy_(torch.where(worlds, meta["next_tile"], meta["tile"]))
+    if args.starts == "frontier":
+        initial_slot.copy_(torch.where(worlds[:T], pending_slot, initial_slot))
     sgs_running.copy_(torch.where(worlds[:T], sgs_next, sgs_running))
     tracks = (meta["kind"] == 1).float()[:, None]
     kind_weights = default_weights * (tracks * tracking_rewards + (1.0 - tracks) * goal_rewards + shared_rewards)
@@ -1107,6 +1160,8 @@ def rollout(obs):
         done = terminated | truncated
         length.add_(1.0)
         success = (terminated & (reward > 10.0)).float()
+        task_index = meta["kind"][:T] * TASKS + meta["task"][:T]
+        transition_counts.view(-1).index_add_(0, task_index, torch.ones_like(task_index))
         index = arm[:T] * 2 + meta["kind"][:T]
         stats["episodes"].view(-1).index_add_(0, index, done[:T].float())
         stats["success"].view(-1).index_add_(0, index, success[:T])
@@ -1136,6 +1191,10 @@ def rollout(obs):
             cause = torch.where(success[T:] > 0, 0, torch.where(timeout, 1, 2))
             index = ((eval_task * (WMAX + 1) + segment) * 3 + cause)[ended]
             ends.view(-1).index_add_(0, index, torch.ones_like(index, dtype=ends.dtype))
+        if args.starts == "frontier":
+            passed = (reached[:T] + success[:T]) > 0
+            start_counts[0].index_add_(0, initial_slot, done[:T].float())
+            start_counts[1].index_add_(0, initial_slot, (done[:T] & passed).float())
         if args.starts == "sgs":
             sgs_record(done[:T], success[:T])
         length.mul_(1.0 - done.float())
@@ -1150,6 +1209,11 @@ def rollout(obs):
 def schedule(k):
     """Set the shares of the worlds that track a clip for the next iteration."""
     global base, progress
+    if replay:
+        if k in replay:
+            shares.fill_(replay[k][0])
+            task_shares.copy_(replay[k][1])
+        return
     if args.schedule == "two_stage":
         shares.fill_(1.0 if k < args.switch else args.share)
     if k % args.interval:
@@ -1163,13 +1227,17 @@ def schedule(k):
         progress = trial["waypoints"].sum(0) / ended.clamp(min=1.0) / SEGMENTS
         rate = torch.where((stride > 0)[:, None], progress, rate)
     success_rate.copy_(torch.where(ended > 0.0, torch.lerp(success_rate, rate, args.smooth), success_rate))
-    if args.starts == "loss":
+    if args.starts in ("loss", "frontier"):
         # An episode that fails from a rung where one from the next rung succeeds is lost between the two: the
         # worlds that start on the clip start there, and a few everywhere.
         on_clip = success_rate[:, : RUNGS - 1]
         ahead = torch.cat([on_clip[:, 1:], torch.ones(TASKS, 1, device=DEVICE)], dim=1)
         lost = (ahead - on_clip).clamp(min=0.0) + 0.1
         stretch_shares.copy_(lost / lost.sum(1, keepdim=True))
+    if args.starts == "frontier":
+        p = ((start_counts[1] + 1) / (start_counts[0] + 2)).view(TASKS, WMAX)
+        start_weights.copy_(valid_start * (0.05 + 4 * p * (1 - p)))
+        start_counts.mul_(1.0 - args.smooth)
     if args.schedule == "progress":
         # The share falls from one to its final value as the tracking worlds stop losing their clips.
         tracked = 1.0 - (stats["lost"][:, 1].sum() / stats["episodes"][:, 1].sum().clamp(min=1.0)).item()
@@ -1205,6 +1273,8 @@ def schedule(k):
         wanted[0] = torch.where(goal_only, (1.1 - fails if args.gate else 1.0) * fails, wanted[0])
         if args.allocation == "deficit":
             # A task gets the worlds of a kind by its share of what they are wanted for, and a few besides.
+            # Exclude held-out and ineligible tasks before computing the exploration floor.
+            wanted = wanted.masked_fill(~kind_seen, 0.0)
             floor = wanted + 0.05 * wanted.max(1, keepdim=True).values.clamp(min=1.0e-3)
             task_shares.copy_(kind_seen * floor / (kind_seen * floor).sum(1, keepdim=True))
     if args.schedule == "deficit":
@@ -1290,7 +1360,10 @@ for k in range(1, args.iterations + 1):
             "eval/waypoints": (
                 evaluation["waypoints"][leader] / evaluation["episodes"][leader].clamp(min=1.0)
             ).tolist(),
-            "task_shares": task_shares.tolist() if args.allocation == "deficit" else None,
+            "task_shares": task_shares.tolist(),
+            "transitions_by_task": transition_counts.tolist(),
+            "start_weights": start_weights.tolist() if args.starts == "frontier" else None,
+            "stretch_shares": stretch_shares.tolist() if args.starts in ("frontier", "loss") else None,
             "std": learners[leader].agent.log_std.exp().mean().item(),
             # The largest KL, learning rate and gradient norm of the updates since the last row, and the returns.
             "watch": learners[leader].watch.tolist(),
@@ -1353,6 +1426,7 @@ for k in range(1, args.iterations + 1):
     # The schedule reads the statistics of the tracking worlds before a log row clears them.
     schedule(k)
     if k % args.log_interval == 0:
+        transition_counts.zero_()
         for value in (*stats.values(), *evaluation.values(), *causes.values(), wild):
             value.zero_()
         for ppo in learners:
