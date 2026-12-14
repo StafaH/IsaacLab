@@ -416,7 +416,8 @@ def stage(arm: tuple[float, ...], *, held: str | None = None, **placements: mdp2
 
 
 GENERATORS = {
-    "table": stage(PREGRASP, **{name: table_cube(name) for name in CUBES}),
+    # Use the higher open posture so a fresh layout can settle with the hand clear.
+    "table": stage(PREPLACE, **{name: table_cube(name) for name in CUBES}),
     "approach_2": stage(
         PREGRASP, cube_1=table_cube("cube_1"), cube_2=below_palm("cube_2", 0.025), cube_3=table_cube("cube_3")
     ),
