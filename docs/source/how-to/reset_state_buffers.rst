@@ -305,6 +305,11 @@ recorded over is not credited. Include velocities, and commands for goal-conditi
 outputs, so that a restored state continues as it was recorded. Recording needs reset states per
 world.
 
+Set ``successful_episodes_only=True`` on ``RecordVisited`` and bind the ``succeeded`` input to
+build a bank from successful episodes. Each world retains its latest eligible sampled state and
+commits at most one state at a successful ending. A failed episode or manual reset discards its
+candidate. Terminal and timeout steps are excluded from candidate selection.
+
 Inspect, pin, and save reset states
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

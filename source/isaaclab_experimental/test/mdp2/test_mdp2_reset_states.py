@@ -78,7 +78,7 @@ def _outside(world: int, joint_pos: wp.array2d(dtype=float)) -> bool:
     return wp.abs(joint_pos[world, 0]) > 0.5
 
 
-outside = mdp2.Term(warp=_outside)
+outside = mdp2.Term(torch=lambda joint_pos: joint_pos[:, 0].abs() > 0.5, warp=_outside)
 
 
 @wp.func
@@ -87,6 +87,14 @@ def _positive(world: int, joint_pos: wp.array2d(dtype=float)) -> float:
 
 
 positive = mdp2.Term(torch=lambda joint_pos: (joint_pos[:, 0] > 0.0).float(), warp=_positive)
+
+
+@wp.func
+def _completed(world: int, joint_pos: wp.array2d(dtype=float)) -> float:
+    return wp.where(joint_pos[world, 0] > 0.5, 1.0, 0.0)
+
+
+completed = mdp2.Term(torch=lambda joint_pos: (joint_pos[:, 0] > 0.5).float(), warp=_completed)
 
 
 @wp.func
@@ -308,6 +316,16 @@ def build_shared(scene: Scene, source, **params):
     )
 
 
+def test_descriptor_selects_the_most_spread_generated_states():
+    scene = Scene(num_worlds=4)
+    joint_pos(scene).copy_(torch.tensor([-0.4, -0.4, 0.0, 0.4], device=DEVICE))
+    descriptor = mdp2.Observation(mdp.joint_pos, inputs={"joint_pos": robot.joint_pos, "joint_ids": robot.joints("x")})
+    generator = mdp2.TaskCfg(observations={"descriptor": {"joint_pos": descriptor}})
+    _, state = build_shared(scene, mdp.FromTask(generator, num_states=2))
+    values = mdp.get_reset_states(state).states["joint_pos"][:, 0]
+    torch.testing.assert_close(values, torch.tensor([-0.4, 0.4], device=DEVICE))
+
+
 def test_stratified_generation_shares_the_states_evenly_over_the_strata():
     """As MDP1's AlphaNIST reset collects them: each stratum gets an even share of distinct states however rarely the
     generator proposes valid ones in it, and the rest go to the sparsest strata."""
@@ -446,6 +464,79 @@ def test_recorded_visited_states_restore_when_pinned():
     assert reset_states.episode_counts[1, 2] == 0 and (reset_states.states["joint_pos"][1, 2:, 0] == 0.2).all()
 
 
+@pytest.mark.parametrize("backend", ["torch", "warp"])
+def test_records_the_latest_eligible_state_only_after_success(backend: str):
+    scene = Scene(num_worlds=5)
+    source = mdp.FromTensors(
+        {
+            "joint_pos": torch.zeros(5, 1, 1, device=DEVICE),
+            "object_pose_w": torch.tensor([[[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]]] * 5, device=DEVICE),
+        }
+    )
+    task = mdp2.TaskCfg(
+        quantities={
+            "eligible": mdp2.Quantity(positive, inputs={"joint_pos": robot.joint_pos}),
+            "completed": mdp2.Quantity(completed, inputs={"joint_pos": robot.joint_pos}),
+        },
+        done=mdp2.quantities.completed,
+        terminations={"end": mdp2.Termination(outside, inputs={"joint_pos": robot.joint_pos})},
+        events={
+            "reset": mdp2.Event(
+                mdp.reset_to_states,
+                inputs={
+                    **ENDED,
+                    "succeeded": mdp2.progress.done,
+                    "record_if": mdp2.quantities.eligible,
+                    "env_origins": scene_entity.env_origins,
+                },
+                outputs=outputs,
+                params={
+                    "source": source,
+                    "record": mdp.RecordVisited(num_states=1, probability=1.0, successful_episodes_only=True),
+                    "sampler": ResetStateSamplerCfg(scores=[BetaSamplingScoreCfg(target=0.4)]),
+                },
+            ),
+        },
+    )
+    builder = mdp2.MDPBuilder(scene.schema)
+    builder.add_task(task)
+    task_mdp = builder.finalize(device=DEVICE, backend=backend)
+    state, transition = task_mdp.state(scene, seed=3), task_mdp.transition()
+    mdp2.startup(task_mdp, state)
+    reset_states = mdp.get_reset_states(state)
+    reset_states.pin(torch.zeros(5, dtype=torch.int32, device=DEVICE))
+    reset(task_mdp, state, [True] * 5)
+
+    evaluate = functools.partial(mdp2.evaluate, task_mdp, state, transition)
+    if backend == "warp" and DEVICE.startswith("cuda"):
+        actions = ProxyArray(wp.zeros((5, 0), dtype=wp.float32, device=DEVICE))
+        mask = ProxyArray(wp.ones(5, dtype=wp.bool, device=DEVICE))
+        evaluate = mdp2.CapturedMDP(task_mdp, state, transition, actions, mask).evaluate
+    pose = scene.data("object", "root_link_pose_w").torch
+    origins = scene.data("scene", "env_origins").torch[:, 0]
+    joint_pos(scene).copy_(torch.tensor([0.1, 0.1, 0.1, 0.1, -0.1], device=DEVICE))
+    pose[:, 0] = origins + 0.2
+    evaluate()
+    joint_pos(scene).copy_(torch.tensor([0.3, 0.4, 0.2, -0.3, -0.2], device=DEVICE))
+    pose[:, 0] = origins + 0.4
+    evaluate()
+    assert (reset_states.states["joint_pos"] == 0.0).all()
+    reset(task_mdp, state, [False, False, True, False, False])
+
+    # World 0 succeeds and restores its latest eligible candidate. World 3 keeps the earlier eligible candidate.
+    # World 1 fails, world 2 reset by hand, and world 4 reached success without an eligible candidate.
+    joint_pos(scene).copy_(torch.tensor([0.9, -0.9, 0.9, 0.9, 0.9], device=DEVICE))
+    pose[:, 0] = origins + 0.9
+    evaluate()
+    stored = torch.tensor([0.3, 0.0, 0.0, 0.1, 0.0], device=DEVICE)
+    torch.testing.assert_close(reset_states.states["joint_pos"][:, 1, 0], stored)
+    torch.testing.assert_close(reset_states.success_rate[[0, 3], 1], torch.full((2,), 0.4, device=DEVICE))
+    reset_states.pin(torch.ones(5, dtype=torch.int32, device=DEVICE))
+    reset(task_mdp, state, [True] * 5)
+    torch.testing.assert_close(joint_pos(scene), stored)
+    torch.testing.assert_close(pose[:, 0], origins + torch.tensor([0.4, 0.0, 0.0, 0.2, 0.0], device=DEVICE))
+
+
 def test_default_resets_keep_the_earlier_events_and_are_not_credited():
     scene = Scene(num_worlds=4)
     task_mdp, state = build(
@@ -578,6 +669,14 @@ def test_backends_and_graph_replay_restore_and_record_the_same_states():
             "needs the succeeded input",
         ),
         (
+            {
+                "source": mdp.FromTask(RESET_STATE_GENERATOR, num_states=2),
+                "record": mdp.RecordVisited(num_states=2, probability=0.5, successful_episodes_only=True),
+                "inputs": ENDED,
+            },
+            "Recording only from successful episodes needs the succeeded input",
+        ),
+        (
             {"source": mdp.FromTask(RESET_STATE_GENERATOR, num_states=2), "strata": {"joint_pos": 2}},
             "strata name outputs of shared reset states",
         ),
@@ -598,6 +697,7 @@ def test_backends_and_graph_replay_restore_and_record_the_same_states():
         "shared_poses_without_origins",
         "crediting_without_ended_episodes",
         "scores_without_outcomes",
+        "successful_recording_without_outcomes",
         "strata_of_states_per_world",
         "strata_of_fractional_values",
     ],
