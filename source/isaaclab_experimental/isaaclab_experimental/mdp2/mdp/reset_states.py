@@ -50,7 +50,7 @@ from ..compiled import MDPState
 from ..config import TaskCfg
 from ..eager import TermContext
 from ..plan import Call
-from ..runtime import actions_capturable, apply_actions, process_actions, startup
+from ..runtime import actions_capturable, apply_actions, observe, process_actions, startup
 from ..terms import Implementation, Term
 
 
@@ -63,10 +63,15 @@ class RecordVisited:
     replaced first; they start as copies of the source's states, so that every slot can be drawn from the start, and
     the copied states are drawn about twice as often until their copies are recorded over. A replaced slot forgets its
     outcomes and starts at the success rate that the sampler's first score targets, so that new states are tried.
+
+    With ``successful_episodes_only``, each world keeps one candidate, its latest eligible sampled state before the
+    episode ended. The candidate enters the reset states when that episode ends with ``succeeded > 0.5``. Manual resets
+    and unsuccessful endings discard the candidate. This option requires the event's ``succeeded`` input.
     """
 
     num_states: int
     probability: float
+    successful_episodes_only: bool = False
 
 
 @dataclass(eq=False)
@@ -206,6 +211,8 @@ class StateGenerator:
             if self._physics_capturable and not (captured and step == 0):
                 # The graph replayed the physics steps, but not their host work, such as counting them.
                 self._scene_data.sim.after_replay(self._scene_data.physics_steps)
+        if self.transition.observations:
+            observe(self.mdp, self.state, self.transition.observations, self._mask)
         self._rolled = True
         return ~self._rejected
 
@@ -527,6 +534,13 @@ class ResetStates:
         self._record_values = {
             name: wp.empty_like(value) if name in self._poses else value for name, value in self._outputs.items()
         }
+        self._candidates = None
+        self._staged = self._staging = None
+        if record is not None and record.successful_episodes_only:
+            self._staged, self._staging = zeros(dtype=wp.bool), zeros(dtype=wp.bool)
+            self._world_rows = wp.from_torch(torch.arange(num_worlds, dtype=torch.int32, device=self._group.device))
+            self._candidates = ResetStateBuffer(dict(outputs))
+            self._candidate_values = {name: wp.empty_like(value) for name, value in outputs.items()}
 
     @property
     def states(self) -> dict[str, torch.Tensor]:
@@ -611,6 +625,7 @@ class ResetStates:
                 self._valid,
                 self._restored,
                 self._writes,
+                self._staged,
             ],
             device=mask.device,
         )
@@ -643,6 +658,7 @@ class ResetStates:
         time_out: wp.array,
         record_if: wp.array | None,
         commands: Mapping[str, wp.array],
+        succeeded: wp.array | None = None,
     ) -> None:
         """Note the masked worlds whose episodes ended, and record the states of those selected into their oldest
         recorded slots."""
@@ -666,18 +682,29 @@ class ResetStates:
                 self._credit,
                 self._recording,
                 self._record_rows,
+                self._staged,
+                self._staging,
+                # Warp needs a typed array even when the successful-only branch is inactive.
+                self._ended if self._candidates is None else succeeded,
             ],
             device=rng.device,
         )
         if record is None:
             return
+        capture_mask = self._recording if self._candidates is None else self._staging
         for name, pose in self._poses.items():
-            _shift(self._recording, self._origins, pose, self._record_values[name], -1.0)
+            _shift(capture_mask, self._origins, pose, self._record_values[name], -1.0)
+        scene_values, command_values = self._record_values, dict(commands)
+        if self._candidates is not None:
+            self._candidates.set_state(self._world_rows, {**scene_values, **command_values}, mask=capture_mask)
+            self._candidates.get_state(self._world_rows, out=self._candidate_values, mask=self._recording)
+            scene_values = {name: self._candidate_values[name] for name in self._outputs}
+            command_values = {name: self._candidate_values[name] for name in self.commands}
         self.sampler.forget(self._record_rows, self._recording, success_rate=self._prior)
         if self.buffer is not None:
-            self.buffer.set_state(self._record_rows, self._record_values, mask=self._recording)
+            self.buffer.set_state(self._record_rows, scene_values, mask=self._recording)
         if self.command_buffer is not None:
-            self.command_buffer.set_state(self._record_rows, dict(commands), mask=self._recording)
+            self.command_buffer.set_state(self._record_rows, command_values, mask=self._recording)
 
     def _per_slot(self, values: torch.Tensor) -> torch.Tensor:
         return values.clone() if self.shared else values.view(self.num_groups, self.size).clone()
@@ -717,6 +744,8 @@ def _init(
         raise ValueError("strata name outputs of shared reset states, such as an object's mesh_variant_ids.")
     if record is not None and (shared or groups is not None or record.num_states < 1):
         raise ValueError("Recording needs reset states per world and at least one slot.")
+    if record is not None and record.successful_episodes_only and "succeeded" not in ctx.inputs:
+        raise ValueError("Recording only from successful episodes needs the succeeded input.")
     if sampler is not None and sampler.scores and "succeeded" not in ctx.inputs:
         raise ValueError("A sampler with scores needs the succeeded input, to score the states by their outcomes.")
     credits = sampler is not None and "succeeded" in ctx.inputs
@@ -780,7 +809,9 @@ def _init(
     reset_states.restore_commands(commands)
     if reset_states.tracks_steps:
         ended = (_as_warp(inputs[name]) for name in ("terminated", "time_out"))
-        reset_states.step(nothing, rng, *ended, _as_warp(inputs.get("record_if")), commands)
+        reset_states.step(
+            nothing, rng, *ended, _as_warp(inputs.get("record_if")), commands, _as_warp(inputs.get("succeeded"))
+        )
 
 
 def _strata(states: Mapping[str, torch.Tensor], strata: Mapping[str, int]) -> torch.Tensor:
@@ -818,12 +849,13 @@ def _step(
     terminated: wp.array | torch.Tensor | None = None,
     time_out: wp.array | torch.Tensor | None = None,
     record_if: wp.array | torch.Tensor | None = None,
+    succeeded: wp.array | torch.Tensor | None = None,
     **arguments: Any,
 ) -> None:
     reset_states: ResetStates = cache["reset_states"]
     if reset_states.tracks_steps:
         commands = {name: _as_warp(arguments[name]) for name in reset_states.commands}
-        reset_states.step(*map(_as_warp, (mask, rng, terminated, time_out, record_if)), commands)
+        reset_states.step(*map(_as_warp, (mask, rng, terminated, time_out, record_if)), commands, _as_warp(succeeded))
 
 
 _hooks = Implementation(compute=_restore, update=_step, reset=_restore_commands)
@@ -850,7 +882,7 @@ Params:
   see :class:`~isaaclab.envs.reset.BalancedStrataScoreCfg`.
 
 Inputs: ``succeeded``, the ended episode's success, credited to the slot it started from, required by a sampler
-with scores;
+with scores or by recording from successful episodes only;
 ``env_origins``, which stores the world-frame poses (scene fields ``*_w`` of transforms, such as
 ``root_link_pose_w``) relative to the environment origins, while local ones, such as ``default_root_pose``, stay;
 ``terminated`` and ``time_out`` (``mdp2.terminated``, ``mdp2.time_out``), required to credit or record, so that only
@@ -874,11 +906,14 @@ def _choose_starts(
     valid: wp.array(dtype=wp.bool),
     restored: wp.array(dtype=wp.bool),
     writes: wp.array(dtype=wp.bool),
+    staged: wp.array(dtype=wp.bool),
 ):
     world = wp.tid()
     writes[world] = False
     if not mask[world]:
         return
+    if staged:
+        staged[world] = False
     # The episode counts if it ended, from a slot that was not recorded over since.
     valid[world] = credit[world] and ended[world]
     ended[world] = False
@@ -905,16 +940,26 @@ def _after_step(
     credit: wp.array(dtype=wp.bool),
     recording: wp.array(dtype=wp.bool),
     rows: wp.array(dtype=wp.int32),
+    staged: wp.array(dtype=wp.bool),
+    staging: wp.array(dtype=wp.bool),
+    succeeded: wp.array(dtype=Any),
 ):
     world = wp.tid()
     if mask and not mask[world]:
         ended[world] = False
         recording[world] = False
+        if staged:
+            staged[world] = False
+            staging[world] = False
         return
     ended[world] = terminated[world] or time_out[world]
     record = not terminated[world] and wp.randf(wp.rand_init(rng[world], 2)) < probability
     if record_if:
         record = record and record_if[world] > 0.5
+    if staged:
+        staging[world] = record and not ended[world]
+        record = ended[world] and staged[world] and float(succeeded[world]) > 0.5
+        staged[world] = (staged[world] or staging[world]) and not ended[world]
     recording[world] = record
     if not record:
         return
