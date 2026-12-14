@@ -53,7 +53,7 @@ PRELOAD = (0.34682, 0.76987, 0.91619, 0.44225, 1.55075, 0.25627, 0.28302, 0.6414
 PREGRASP = (-0.08533, -0.48201, 0.23100, 2.05557, -0.18292, -0.62294, 2.62545)
 # The calibrated pinch center is 50 mm above the table at this posture.
 NEAR_PICK = (-0.07270, -0.52854, 0.21680, 2.06193, -0.20103, -0.57110, 2.63976)
-LIFTED = (-0.10336, -0.41554, 0.25126, 2.04648, -0.15747, -0.69700, 2.60500)
+LIFTED = (-0.12172, -0.35254, 0.27019, 2.03049, -0.13213, -0.77475, 2.58346)
 PREPLACE = (-0.12911, -0.31703, 0.27674, 2.01871, -0.11646, -0.82014, 2.56989)
 TOP_PREPLACE = (-0.15544, -0.18251, 0.29636, 1.93771, -0.06149, -1.03035, 2.52376)
 STATES_PER_STAGE = 128
@@ -170,9 +170,10 @@ def _lost_grasp(
     body_ids: wp.array(dtype=wp.int32),
     object_pose_w: wp.array(dtype=wp.transformf),
     position: wp.vec3f,
+    radius: float,
 ) -> bool:
     center = wp.transform_point(body_link_pose_w[world, body_ids[0]], position)
-    return wp.length(wp.transform_get_translation(object_pose_w[world]) - center) > 0.025
+    return wp.length(wp.transform_get_translation(object_pose_w[world]) - center) > radius
 
 
 lost_grasp = mdp2.Term(warp=_lost_grasp)
@@ -367,7 +368,7 @@ def stage(arm: tuple[float, ...], *, held: str | None = None, **placements: mdp2
         grasp_check = mdp2.Termination(
             lost_grasp,
             inputs={**palm_inputs, "object_pose_w": entity.root_link_pose_w},
-            params={"position": PALM_TO_CUBE},
+            params={"position": PALM_TO_CUBE, "radius": 0.018},
         )
     return mdp2.TaskCfg(
         actions=ACTIONS,
