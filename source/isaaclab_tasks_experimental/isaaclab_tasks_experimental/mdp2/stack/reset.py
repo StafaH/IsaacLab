@@ -53,6 +53,7 @@ def _place_under_tool(
     height: float,
     xy_range: float,
     yaw_range: float,
+    yaw_reference: wp.quatf,
     rng: wp.int32,
 ) -> None:
     hand = body_link_pose_w[world, body_ids[0]]
@@ -60,14 +61,15 @@ def _place_under_tool(
     x = tool[0] + wp.randf(wp.rand_init(rng, 0), -xy_range, xy_range)
     y = tool[1] + wp.randf(wp.rand_init(rng, 1), -xy_range, xy_range)
     position = wp.vec3f(x, y, env_origins[world][2] + height)
-    object_pose_w[world] = wp.transformf(position, _random_yaw(rng, 2, _yaw(hand), yaw_range))
+    heading = hand * wp.transformf(wp.vec3f(), yaw_reference)
+    object_pose_w[world] = wp.transformf(position, _random_yaw(rng, 2, _yaw(heading), yaw_range))
     object_vel_w[world] = wp.spatial_vectorf()
 
 
-place_under_tool = Term(warp=_place_under_tool, random=True)
+place_under_tool = Term(warp=_place_under_tool, params={"yaw_reference": (0.0, 0.0, 0.0, 1.0)}, random=True)
 """Place the object at rest below the tool, at ``height`` above the environment origin [m], within ``xy_range`` of
-the tool horizontally [m] and turned by up to ``yaw_range`` [rad] from the hand's heading. The event must ask for a
-commit, to read the body pose that the joint reset gave."""
+the tool horizontally [m] and turned by up to ``yaw_range`` [rad] from ``yaw_reference`` in the hand frame.
+The event must ask for a commit, to read the body pose that the joint reset gave."""
 
 
 @wp.func

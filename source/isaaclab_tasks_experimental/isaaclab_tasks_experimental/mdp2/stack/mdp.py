@@ -115,6 +115,65 @@ one below within ``xy_tolerance`` [m] and one cube ``size`` above it within ``z_
 
 
 @wp.func
+def _clear_of_cube(
+    world: int,
+    cube: wp.transformf,
+    body_link_pose_w: wp.array2d(dtype=wp.transformf),
+    body_ids: wp.array(dtype=wp.int32),
+    size: float,
+    clearance: float,
+) -> bool:
+    cube_from_world = wp.transform_inverse(cube)
+    for i in range(body_ids.shape[0]):
+        point = wp.transform_get_translation(body_link_pose_w[world, body_ids[i]])
+        local = wp.transform_point(cube_from_world, point)
+        distance_sq = float(0.0)
+        for axis in range(3):
+            gap = wp.max(wp.abs(local[axis]) - 0.5 * size, 0.0)
+            distance_sq += gap * gap
+        if distance_sq < clearance * clearance:
+            return False
+    return True
+
+
+@wp.func
+def _tower_clear_of_hand(
+    world: int,
+    cube_1_pose_w: wp.array(dtype=wp.transformf),
+    cube_2_pose_w: wp.array(dtype=wp.transformf),
+    cube_3_pose_w: wp.array(dtype=wp.transformf),
+    cube_1_vel_w: wp.array(dtype=wp.spatial_vectorf),
+    cube_2_vel_w: wp.array(dtype=wp.spatial_vectorf),
+    cube_3_vel_w: wp.array(dtype=wp.spatial_vectorf),
+    env_origins: wp.array(dtype=wp.vec3f),
+    placed: wp.array(dtype=float),
+    body_link_pose_w: wp.array2d(dtype=wp.transformf),
+    body_ids: wp.array(dtype=wp.int32),
+    size: float,
+    max_speed: float,
+    clearance: float,
+) -> float:
+    base_height = wp.transform_get_translation(cube_1_pose_w[world])[2] - env_origins[world][2]
+    if placed[world] < 2.0 or wp.abs(base_height - 0.5 * size) > 0.012:
+        return 0.0
+    still = (
+        wp.length(wp.spatial_top(cube_1_vel_w[world])) < max_speed
+        and wp.length(wp.spatial_top(cube_2_vel_w[world])) < max_speed
+        and wp.length(wp.spatial_top(cube_3_vel_w[world])) < max_speed
+    )
+    clear = (
+        _clear_of_cube(world, cube_1_pose_w[world], body_link_pose_w, body_ids, size, clearance)
+        and _clear_of_cube(world, cube_2_pose_w[world], body_link_pose_w, body_ids, size, clearance)
+        and _clear_of_cube(world, cube_3_pose_w[world], body_link_pose_w, body_ids, size, clearance)
+    )
+    return wp.where(still and clear, 1.0, 0.0)
+
+
+tower_clear_of_hand = Term(warp=_tower_clear_of_hand)
+"""A stationary tower on the table, with palm and fingertip origins clear of each oriented cube."""
+
+
+@wp.func
 def _out_of_workspace(
     world: int,
     cube_1_pose_w: wp.array(dtype=wp.transformf),
