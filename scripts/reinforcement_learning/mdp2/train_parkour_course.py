@@ -589,12 +589,16 @@ if args.replay_allocation:
     if args.interval != args.log_interval or args.iterations % args.interval:
         parser.error("Replay needs one complete log row per allocation interval")
     for row in donor["history"]:
-        weights = torch.tensor(row["task_shares"], device=DEVICE)
-        if weights.shape != task_shares.shape or not (weights >= 0).all() or weights[~kind_seen].any():
+        replay_weights = torch.tensor(row["task_shares"], device=DEVICE)
+        if (
+            replay_weights.shape != task_shares.shape
+            or not (replay_weights >= 0).all()
+            or replay_weights[~kind_seen].any()
+        ):
             parser.error("Invalid replay task weights")
-        if not torch.allclose(weights.sum(1), torch.ones(2, device=DEVICE)) or not 0 <= row["share"] <= 1:
+        if not torch.allclose(replay_weights.sum(1), torch.ones(2, device=DEVICE)) or not 0 <= row["share"] <= 1:
             parser.error("Invalid replay probabilities")
-        replay[row["iteration"] - args.interval] = (row["share"], weights)
+        replay[row["iteration"] - args.interval] = (row["share"], replay_weights)
     if sorted(replay) != list(range(0, args.iterations, args.interval)):
         parser.error("Incomplete replay history")
     shares.fill_(replay[0][0])
