@@ -26,7 +26,7 @@ case "$arm" in
     task) opts+=(--allocation deficit --gate) ;;
     joint) opts+=(--schedule deficit --allocation deficit --gate) ;;
     state) opts+=(--schedule deficit --allocation deficit --gate --starts frontier) ;;
-    replay) opts+=(--replay_allocation "$out/joint_s${DONOR_SEED:?}.json") ;;
+    replay) if [[ -z ${4:-} ]]; then opts+=(--replay_allocation "$out/joint_s${DONOR_SEED:?}.json"); fi ;;
     *) exit 2 ;;
 esac
 if [[ -n ${4:-} ]]; then
