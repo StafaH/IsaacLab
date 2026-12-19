@@ -10,6 +10,7 @@
 # Use HOLD=6 to train balance during a longer final segment. Frozen evaluation always uses the full deadline.
 # Use ASCENT=1 for taller obstacles, then ASCENT=2 to focus on the taller half with 10% tracking.
 # ASCENT=3 adds more full-height training layouts and the last intermediate heights.
+# Set LANDING to reward upright, low-speed descent toward the floor waypoint.
 # Use the same variables for frozen evaluation to select the corresponding checkpoint.
 # RUN_ROOT contains the v15 teacher and v20/motions described in allocation_study.sh.
 set -euo pipefail
@@ -54,6 +55,7 @@ if [[ ${ASCENT:-0} == 3 ]]; then
     share=0.1
 fi
 if [[ -n ${HOLD:-} ]]; then recipe+=(--segment 12 --hold "$HOLD"); fi
+if [[ -n ${LANDING:-} ]]; then recipe+=(--landing "$LANDING"); fi
 out=${STUDY_DIR:-$root/$version}
 export PARKOUR_MOTIONS=$out/motions PARKOUR_TILE=24 PARKOUR_SIM_DT=0.0083333333 PARKOUR_DECIMATION=4
 mkdir -p "$out"
@@ -66,6 +68,7 @@ seed=$3
 height=terrain
 prefix=$out/${arm}_s$seed
 if [[ -n ${HOLD:-} ]]; then prefix=${prefix}_hold$HOLD; fi
+if [[ -n ${LANDING:-} ]]; then prefix=${prefix}_land$LANDING; fi
 if [[ -n ${RECOVERY_STEPS:-} ]]; then prefix=${prefix}_r$RECOVERY_STEPS; fi
 if [[ -n ${WALKER:-} ]]; then height=world; prefix=${prefix}_walk; fi
 opts=(--share "$share")
