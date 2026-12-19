@@ -181,10 +181,10 @@ for part in (sys.argv[4] if len(sys.argv) > 4 else "lines:60-69,towers:70-79").s
     kind, _, variant = kind.partition("@")
     scale, offset = 1.0, 0
     if variant:
-        if max_step is not None:
-            raise ValueError("Use either a height factor or a maximum step")
         factor, shift = variant.split("+")
         scale, offset = float(factor), int(shift)
+        if max_step is not None and scale != 1.0:
+            raise ValueError("Use either a height factor or a maximum step")
         if not 0 <= scale <= 1 or offset <= 0:
             raise ValueError("Expected a height factor in [0, 1] and a positive course number offset")
     sets.append((kind, range(low + offset, high + offset + 1), scale, offset))
