@@ -9,18 +9,21 @@
 set -euo pipefail
 scripts=$(dirname "$0")
 # Set REPLICATION=1 during preparation and scoring for 24 independent layouts per family.
+cap=()
 version=v36 seed=103 worlds=1088 split=--audit
 sets=lines:560-567,towers:570-577
 courses=560,561,562,563,564,565,566,567,570,571,572,573,574,575,576,577
 if [[ ${REPLICATION:-0} == 1 ]]; then
     version=v38 seed=104 worlds=3136 split=--replication
+    # Diagnostic only. Keep the capped courses separate from the original replication.
+    if [[ ${HEIGHT_DIAGNOSTIC:-0} == 1 ]]; then version=v39; cap=(0.54); fi
     sets=lines:4000-4023,towers:4100-4123
     courses=$(seq -s, 4000 4023),$(seq -s, 4100 4123)
 fi
 export PARKOUR_MOTIONS="$1/$version/motions" PARKOUR_TILE=24 PARKOUR_SIM_DT=0.0083333333 PARKOUR_DECIMATION=4
 if [[ $2 == prepare ]]; then
     uv run --no-sync python "$scripts/make_long_courses.py" "$1/v20/motions" "$PARKOUR_MOTIONS" 24 \
-        "$sets"
+        "$sets" "${cap[@]}"
     exit
 fi
 : "${PARKOUR_ROBOT_USD:?}"

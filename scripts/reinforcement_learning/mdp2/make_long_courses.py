@@ -5,7 +5,7 @@
 
 """Make long obstacle courses, procedurally, as clips with waypoints (the format of make_courses.py).
 
-    make_long_courses.py <folder with every level of the clips> <out folder> [tile size, 24] [sets]
+    make_long_courses.py <folder with every level of the clips> <out folder> [tile size, 24] [sets] [maximum step in m]
 
 The sets default to ``lines:60-69,towers:70-79``. A set is ``lines``, ``towers``, ``lines20`` (lines of twenty
 boxes, as the long courses of HIL), ``lines1`` or ``lines2`` (short lines of one or two boxes), ``lines1near``
@@ -14,6 +14,7 @@ boxes, as the long courses of HIL), ``lines1`` or ``lines2`` (short lines of one
 Use e.g. ``lines@0.25+800:60-62`` to generate routes 860-862 using the same horizontal paths, turns and
 landing points as 60-62 with a quarter of their relief above the slab. A factor of zero removes the boxes.
 Keep all variants of a given seed in the same split.
+A maximum step caps each individual rise on unscaled layouts for matched height diagnostics.
 
 Links every file of the first folder into the second, then adds, at the levels 0.6 to 1.2:
 
@@ -108,6 +109,8 @@ def line(rng, level, floor, top, half, scale, count=5, near=(1.2, 2.0)):
         depth, width = rng.uniform(0.7, 2.4), rng.uniform(1.4, 2.2)
         height = STEP * float(level) * rng.uniform(0.6, 1.0)
         height = SLAB + scale * (height - SLAB)
+        if max_step is not None:
+            height = SLAB + min(max_step, height - SLAB)
         # The near face 1.2 to 2.0 m ahead, so that faces are 2 to 3 m apart with the landing in front of the last.
         face = at + rng.uniform(*near) * ahead
         boxes.append(box(face + 0.5 * depth * ahead, (depth, width), height, heading))
@@ -144,7 +147,11 @@ def tower(rng, level, floor, top, half, scale):
                 poses.append(pose(floor, centres[k - 1], surface, new))
             heading = new
         height += STEP * float(level) * rng.uniform(0.6, 1.0)
+        previous = surface
         surface = SLAB + scale * (height - SLAB)
+        if max_step is not None:
+            surface = min(previous + max_step, surface)
+            height = surface
         boxes.append(box(centre, (CELL, CELL), surface, 0.0))
         entry = centre - 0.5 * CELL * rotate([1.0, 0.0], heading)
         poses.append(pose(top, entry + 0.5 * rotate([1.0, 0.0], heading), surface, heading))
@@ -164,6 +171,9 @@ def write(folder, number, level, fps, poses, boxes, tile):
 
 source, folder = sys.argv[1], sys.argv[2]
 tile = float(sys.argv[3]) if len(sys.argv) > 3 else 24.0
+max_step = float(sys.argv[5]) if len(sys.argv) > 5 else None
+if max_step is not None and not 0 < max_step < np.inf:
+    raise ValueError("Expected a positive finite maximum step in metres")
 sets = []
 for part in (sys.argv[4] if len(sys.argv) > 4 else "lines:60-69,towers:70-79").split(","):
     kind, numbers = part.split(":")
@@ -171,6 +181,8 @@ for part in (sys.argv[4] if len(sys.argv) > 4 else "lines:60-69,towers:70-79").s
     kind, _, variant = kind.partition("@")
     scale, offset = 1.0, 0
     if variant:
+        if max_step is not None:
+            raise ValueError("Use either a height factor or a maximum step")
         factor, shift = variant.split("+")
         scale, offset = float(factor), int(shift)
         if not 0 <= scale <= 1 or offset <= 0:
