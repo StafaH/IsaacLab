@@ -1,0 +1,63 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+
+"""Compare frozen full-course results, treating each layout as one independent unit.
+
+Use --audit for the second set of eight new layouts per family. The paired bootstrap describes variation
+across layouts for the supplied policies. Repeated starts do not replace independent training seeds.
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+from score_approach import paired_delta
+
+
+def score(path: Path, first: int, size: int):
+    """Read one balanced report with a single terminal log interval."""
+    data = json.loads(path.read_text())
+    args = data["args"]
+    if not (args["frozen"] and args["first_episode"] and args["ladder"] == "0,4" and len(data["history"]) == 1):
+        raise ValueError(f"{path} requires one frozen log interval covering first episodes on ladder 0,4")
+    if args["deadline"] != "total" or args["segment"] != 12 or args["levels"] != "0.8":
+        raise ValueError(f"{path} requires level 0.8 and 12 seconds per leg with a total deadline")
+    expected, remainder = divmod(args["eval_envs"], 2 * len(data["tasks"]))
+    if remainder or not expected:
+        raise ValueError(f"Unbalanced evaluation in {path}")
+    row = data["history"][0]
+    tasks = [f"climb_{i} z0.8 course" for i in range(first, first + size)]
+    rates = []
+    for task in tasks:
+        i = data["tasks"].index(task)
+        counts = row["eval/episodes"][i]
+        if data["seen"][i] or counts != [expected, 0, 0, 0, expected]:
+            raise ValueError(f"{path} requires balanced held-out counts for {task}, got {counts}")
+        rates.append([row["eval/tasks"][i][rung] for rung in (0, 4)])
+    rates = np.array(rates)
+    hits = np.rint(rates * expected).astype(int)
+    print(
+        f"{path.stem} {hits.sum()}/{2 * expected * size} ({rates.mean():.1%}),"
+        f" nominal {rates[:, 0].mean():.1%}, perturbed {rates[:, 1].mean():.1%},"
+        f" layouts with a finish {(hits.sum(axis=1) > 0).sum()}/{size},"
+        f" counts by layout {hits.sum(axis=1).tolist()}"
+    )
+    return data["tasks"], data["seen"], args, rates
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reports", type=Path, nargs="+")
+    parser.add_argument("--audit", action="store_true")
+    options = parser.parse_args()
+    start, count = (560, 8) if options.audit else (460, 4)
+    for family, number in (("Lines", start), ("Towers", start + 10)):
+        print(family)
+        reference = score(options.reports[0], number, count)
+        for report in options.reports[1:]:
+            result = score(report, number, count)
+            paired_delta(reference, result)
