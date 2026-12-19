@@ -8,6 +8,7 @@
 # Set RECOVERY_STEPS to delay course rewards. Set WALKER to a world-height checkpoint to initialize from walking.
 # Set SMALL_STEPS=1 for the finer height progression and per-foot shaping, including during prepare.
 # Use HOLD=6 to train balance during a longer final segment. Frozen evaluation always uses the full deadline.
+# Use ASCENT=1 for taller obstacles, then ASCENT=2 to focus on the taller half with 10% tracking.
 # Use the same variables for frozen evaluation to select the corresponding checkpoint.
 # RUN_ROOT contains the v15 teacher and v20/motions described in allocation_study.sh.
 set -euo pipefail
@@ -26,7 +27,7 @@ if [[ ${SMALL_STEPS:-0} == 1 && ${ASCENT:-0} != 1 ]]; then
     recipe=(--starts frontier --failed 0.75 --progress 5 --foot_clearance 12 --upright 3)
 fi
 # Continue from a small-step policy using the same seed geometries at progressively higher relief.
-if [[ ${ASCENT:-0} == 1 ]]; then
+if [[ ${ASCENT:-0} == 1 || ${ASCENT:-0} == 2 ]]; then
     version=v27
     sets+=',lines@0.17+1100:60-63,towers@0.17+1100:70-73,lines@0.33+1200:60-63,towers@0.33+1200:70-73'
     sets+=',lines@0.42+1300:60-63,towers@0.42+1300:70-73,lines@0.68+1400:60-63,towers@0.68+1400:70-73'
@@ -34,6 +35,13 @@ if [[ ${ASCENT:-0} == 1 ]]; then
     train=1160,1170,860,870,1260,1270,1360,1370,760,770,1460,1470,1560,1570,60,70,1261,1271
     controls=863,873,1263,1273,763,773
     recipe=(--starts frontier --failed 0.75 --progress 5 --foot_clearance 12 --upright 3)
+fi
+share=0.25
+if [[ ${ASCENT:-0} == 2 ]]; then
+    version=v28
+    train=1260,1270,1360,1370,760,770,1460,1470,1560,1570,60,70,1361,1371,761,771,1461,1471
+    controls=1363,1373,763,773,1463,1473
+    share=0.1
 fi
 if [[ -n ${HOLD:-} ]]; then recipe+=(--segment 12 --hold "$HOLD"); fi
 out=${STUDY_DIR:-$root/$version}
@@ -50,7 +58,7 @@ prefix=$out/${arm}_s$seed
 if [[ -n ${HOLD:-} ]]; then prefix=${prefix}_hold$HOLD; fi
 if [[ -n ${RECOVERY_STEPS:-} ]]; then prefix=${prefix}_r$RECOVERY_STEPS; fi
 if [[ -n ${WALKER:-} ]]; then height=world; prefix=${prefix}_walk; fi
-opts=(--share 0.25)
+opts=(--share "$share")
 case "$arm" in
     fixed) ;;
     task) opts+=(--allocation deficit --gate) ;;
