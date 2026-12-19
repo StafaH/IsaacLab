@@ -229,6 +229,9 @@ parser.add_argument(
 )
 parser.add_argument("--teacher", default=None, help="Path of a tracker whose actions the tracking worlds imitate")
 parser.add_argument("--imitation", type=float, default=1.0, help="Weight of the distance to the teacher's actions")
+parser.add_argument(
+    "--tower_expert", help="With --distill, use this second expert on ascending courses and retain tracking labels"
+)
 parser.add_argument("--distill", default=None, help="Path of a full policy whose actions every training world imitates")
 parser.add_argument(
     "--distill_half", type=float, default=0.5, help="Share of the iterations over which imitation gives way to PPO"
@@ -836,7 +839,9 @@ if args.teacher:
     teacher.to(DEVICE).load_state_dict(tracker)
 
 
-expert = None
+expert = tower_expert = None
+if args.tower_expert and not args.distill:
+    parser.error("--tower_expert requires --distill for the horizontal courses")
 if args.distill:
     # As PHP distills its experts: the policy acts, a full policy that the critic's observations start with labels
     # every world, and the weight of its labels falls from one to a tenth over the first ``distill_half`` of the
@@ -848,6 +853,11 @@ if args.distill:
     hidden = [layer.shape[0] for name, layer in state.items() if name.startswith("actor.") and layer.dim() == 2][:-1]
     expert = Agent(FULL, ACTIONS, hidden, args.init_std, obs["critic"].shape[1]).to(DEVICE)
     expert.load_state_dict(state)
+    if args.tower_expert:
+        # Only the training label depends on the complete path. Neither task IDs nor future waypoints enter the actor.
+        tower = (stride > 0) & (root_pose[tasks[:, 2], 2] > root_pose[tasks[:, 1], 2] + 0.2)
+        tower_expert = Agent(FULL, ACTIONS, hidden, args.init_std, obs["critic"].shape[1]).to(DEVICE)
+        tower_expert.load_state_dict(torch.load(args.tower_expert, map_location=DEVICE, weights_only=True))
     if not args.load:
         for ppo in learners:
             for name in ("critic", "critic_obs", "returns"):
@@ -999,7 +1009,8 @@ def distill_weights(k):
     share = max(0.1, 1.0 - k / (args.distill_half * args.iterations))
     for ppo in learners:
         ppo.imitation_coef.fill_(args.imitation * share)
-        ppo.rl_coef.fill_(1.0 - share)
+        # Multi-teacher supervision supplements PPO, including on tasks without a course expert.
+        ppo.rl_coef.fill_(1.0 if tower_expert is not None else 1.0 - share)
 
 
 def teacher_actions(obs, rows=slice(0, T)):
@@ -1135,7 +1146,20 @@ def rollout(obs):
             targets = teacher_actions(obs) if teacher else None
             tracks = (meta["kind"][:T] == 1).float()
             if expert is not None:
-                targets, tracks = expert.actor(expert.obs(obs["critic"][:T, :FULL])), torch.ones_like(tracks)
+                full_obs = obs["critic"][:T, :FULL]
+                labels = expert.actor(expert.obs(full_obs))
+                if tower_expert is None:
+                    targets, tracks = labels, torch.ones_like(tracks)
+                else:
+                    task = meta["task"][:T]
+                    ascent = tower_expert.actor(tower_expert.obs(full_obs))
+                    labels = torch.where(tower[task, None], ascent, labels)
+                    course = stride[task] > 0
+                    if targets is not None:
+                        targets = torch.where(course[:, None], labels, targets)
+                        tracks = torch.where(course, 1.0, tracks)
+                    else:
+                        targets, tracks = labels, course.float()
             for a, ppo in enumerate(learners):
                 imitation = (targets[train[a]], tracks[train[a]]) if targets is not None else (None, None)
                 actions[train[a]] = ppo.act(
