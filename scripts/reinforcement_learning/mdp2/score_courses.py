@@ -6,8 +6,10 @@
 
 """Compare frozen full-course results, treating each layout as one independent unit.
 
-Use --audit for the second set of eight new layouts per family. The paired bootstrap describes variation
-across layouts for the supplied policies. Repeated starts do not replace independent training seeds.
+Use --audit for eight layouts per family or --replication for 24 fresh layouts per family.
+The paired bootstrap describes variation
+across layouts for the supplied policies.
+Repeated starts do not replace independent training seeds.
 """
 
 import argparse
@@ -52,10 +54,15 @@ def score(path: Path, first: int, size: int):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", type=Path, nargs="+")
-    parser.add_argument("--audit", action="store_true")
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument("--audit", action="store_true")
+    split.add_argument("--replication", action="store_true")
     options = parser.parse_args()
     start, count = (560, 8) if options.audit else (460, 4)
-    for family, number in (("Lines", start), ("Towers", start + 10)):
+    tower_start = start + 10
+    if options.replication:
+        start, tower_start, count = 4000, 4100, 24
+    for family, number in (("Lines", start), ("Towers", tower_start)):
         print(family)
         reference = score(options.reports[0], number, count)
         for report in options.reports[1:]:
