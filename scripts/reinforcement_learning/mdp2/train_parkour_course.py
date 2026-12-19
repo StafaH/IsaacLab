@@ -204,6 +204,9 @@ parser.add_argument(
     "--progress", type=float, default=0.0, help="Reward per metre a goal world's root comes closer to its goal"
 )
 parser.add_argument(
+    "--foot_clearance", type=float, default=0.0, help="Credit per foot for clearing the edge of an ascending segment"
+)
+parser.add_argument(
     "--recovery_steps",
     type=int,
     default=0,
@@ -1031,6 +1034,11 @@ def command(done=None):
 
 goal_distance = torch.full((T,), torch.nan, device=DEVICE)
 goal_stage = torch.zeros(T, device=DEVICE)
+if args.foot_clearance:
+    if not args.progress:
+        parser.error("--foot_clearance requires --progress")
+    ankles = [body_names.index(f"{side}_ankle_roll_link") for side in ("left", "right")]
+    best_clearance = zeros(T, 2)
 if args.recovery_steps:
     if args.recovery_steps < 0 or not args.progress:
         parser.error("--recovery_steps requires a positive delay and --progress")
@@ -1136,6 +1144,20 @@ def rollout(obs):
             goal_stage.copy_(stage[:T])
             learned = learned.clone()
             shaping = args.progress * gain * (meta["kind"][:T] == 0).float()
+            if args.foot_clearance:
+                # Long courses place a standing target 45-50 cm inside each leading edge. Reward the swing
+                # towards its surface once per foot and ascent. Repeated kicks cannot accumulate credit.
+                prior = root_pose[(frame - gap).long(), :3] + tile_origin[meta["tile"][:T]]
+                ascent = (gap > 0) & (goal[:, 2] - prior[:, 2] > 0.06) & ~reset
+                feet = robot.data.body_link_pose_w.torch[:T, ankles, :3]
+                horizontal = (feet[..., :2] - goal[:, None, :2]).norm(dim=-1)
+                # The ankle must rise above the lip before the foot can move over the platform.
+                deficit = (goal[:, None, 2] - 0.69 - feet[..., 2]).clamp_min(0)
+                score = torch.exp(-((horizontal / 0.65).square() + 6.0 * deficit))
+                score = torch.where(ascent[:, None], score.nan_to_num(), 0.0)
+                best_clearance.masked_fill_((reset | (advanced[:T] > 0))[:, None], 0.0)
+                shaping += args.foot_clearance * (score - best_clearance).clamp_min(0).sum(1)
+                best_clearance.copy_(torch.maximum(best_clearance, score))
             if args.recovery_steps:
                 # A dive can cross a waypoint just before a fall. Defer its credit until the robot recovers.
                 # Keep negative progress immediate and clear all unpaid rewards across episode boundaries.
