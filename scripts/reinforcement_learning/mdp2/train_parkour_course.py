@@ -204,6 +204,9 @@ parser.add_argument(
     "--progress", type=float, default=0.0, help="Reward per metre a goal world's root comes closer to its goal"
 )
 parser.add_argument(
+    "--hold", type=float, default=0.0, help="Reward per second of staying upright at the final course target"
+)
+parser.add_argument(
     "--foot_clearance", type=float, default=0.0, help="Credit per foot for clearing the edge of an ascending segment"
 )
 parser.add_argument(
@@ -1034,6 +1037,8 @@ def command(done=None):
 
 goal_distance = torch.full((T,), torch.nan, device=DEVICE)
 goal_stage = torch.zeros(T, device=DEVICE)
+if args.hold and not args.progress:
+    parser.error("--hold requires --progress")
 if args.foot_clearance:
     if not args.progress:
         parser.error("--foot_clearance requires --progress")
@@ -1169,6 +1174,14 @@ def rollout(obs):
                 shaping = shaping - credit + pending_credit[0] * (up > 0.8)
                 pending_credit.copy_(pending_credit.roll(-1, dims=0))
                 pending_credit[-1].copy_(credit)
+            if args.hold:
+                # Train stationary balance after the last transition. Leave sparse evaluation rewards unchanged.
+                final = (gap > 0) & (frame == episode[:T, 2]) & ~reset
+                pose = robot.data.root_link_pose_w.torch[:T]
+                delta = pose[:, :3] - goal
+                upright = pose[:, 3:5].square().sum(-1) < 0.05
+                near = (delta[:, :2].norm(dim=-1) < args.radius) & (delta[:, 2].abs() < 0.15)
+                shaping += args.hold * env.step_dt * (final & upright & near).float()
             learned[:T] += shaping
             goal_distance.copy_(torch.where(reset, torch.nan, distance))
         if args.bank:

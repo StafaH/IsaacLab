@@ -7,6 +7,7 @@
 # Run course_curriculum.sh RUN_ROOT prepare once, then RUN_ROOT {fixed|joint|goal} SEED [test pair 0-3]
 # Set RECOVERY_STEPS to delay course rewards. Set WALKER to a world-height checkpoint to initialize from walking.
 # Set SMALL_STEPS=1 for the finer height progression and per-foot shaping, including during prepare.
+# Use HOLD=6 to train balance during a longer final segment. Frozen evaluation always uses the full deadline.
 # Use the same variables for frozen evaluation to select the corresponding checkpoint.
 # RUN_ROOT contains the v15 teacher and v20/motions described in allocation_study.sh.
 set -euo pipefail
@@ -24,6 +25,7 @@ if [[ ${SMALL_STEPS:-0} == 1 ]]; then
     controls=1063,1073,1163,1173,863,873
     recipe=(--starts frontier --failed 0.75 --progress 5 --foot_clearance 12 --upright 3)
 fi
+if [[ -n ${HOLD:-} ]]; then recipe+=(--segment 12 --hold "$HOLD"); fi
 out=${STUDY_DIR:-$root/$version}
 export PARKOUR_MOTIONS=$out/motions PARKOUR_TILE=24 PARKOUR_SIM_DT=0.0083333333 PARKOUR_DECIMATION=4
 mkdir -p "$out"
@@ -35,6 +37,7 @@ fi
 seed=$3
 height=terrain
 prefix=$out/${arm}_s$seed
+if [[ -n ${HOLD:-} ]]; then prefix=${prefix}_hold$HOLD; fi
 if [[ -n ${RECOVERY_STEPS:-} ]]; then prefix=${prefix}_r$RECOVERY_STEPS; fi
 if [[ -n ${WALKER:-} ]]; then height=world; prefix=${prefix}_walk; fi
 opts=(--share 0.25)
