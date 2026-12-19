@@ -12,6 +12,7 @@
 # ASCENT=3 adds more full-height training layouts and the last intermediate heights.
 # Set LANDING to reward upright, low-speed descent toward the floor waypoint.
 # ASCENT=4 isolates horizontal courses. ASCENT=5 adds back six towers and trains with the full deadline.
+# ASCENT=6 mixes single-box approaches and landings with full routes.
 # Set TRANSITION_WEIGHT to prioritize joining adjacent legs with poor transfer from standing starts.
 # Use the same variables for frozen evaluation to select the corresponding checkpoint.
 # RUN_ROOT contains the v15 teacher and v20/motions described in allocation_study.sh.
@@ -47,7 +48,7 @@ if [[ ${ASCENT:-0} == 2 ]]; then
     controls=1363,1373,763,773,1463,1473
     share=0.1
 fi
-if [[ ${ASCENT:-0} =~ ^[345]$ ]]; then
+if [[ ${ASCENT:-0} =~ ^[3456]$ ]]; then
     version=v29
     sets+=',lines@0.68+1400:60-65,towers@0.68+1400:70-75,lines@0.83+1500:60-65,towers@0.83+1500:70-75'
     sets+=',lines@0.92+1600:60-65,towers@0.92+1600:70-75'
@@ -64,6 +65,14 @@ elif [[ ${ASCENT:-0} == 5 ]]; then
     version=v33
     train=760,761,1460,1461,1470,1471,1560,1561,1570,1571,1660,1661,70,74,60,61,64,65,62,1462,1562,1662
     recipe+=(--deadline total)
+    share=0.05
+fi
+if [[ ${ASCENT:-0} == 6 ]]; then
+    version=v34
+    sets+=',lines1:2001-2006,lines1:2009-2009,lines1:2016-2016,lines1:2018-2018,lines1:2020-2020'
+    sets+=',lines1:2023-2024,lines1:2026-2026,lines1:2029-2029,lines1:2036-2036,lines1:2038-2038'
+    train=2001,2002,2003,2004,2005,2006,2009,2016,2018,2020,2023,2024,1560,1561,1660,1661,60,61,64,65,70,74
+    controls=2026,2029,2036,2038,1563,1663
     share=0.05
 fi
 if [[ -n ${HOLD:-} ]]; then recipe+=(--segment 12 --hold "$HOLD"); fi
