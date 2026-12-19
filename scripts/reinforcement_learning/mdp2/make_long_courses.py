@@ -9,7 +9,11 @@
 
 The sets default to ``lines:60-69,towers:70-79``. A set is ``lines``, ``towers``, ``lines20`` (lines of twenty
 boxes, as the long courses of HIL), ``lines1`` or ``lines2`` (short lines of one or two boxes), ``lines1near``
-(one box 0.4 to 0.6 m ahead), and a range of course numbers: test sets take numbers no training set uses.
+(one box 0.4 to 0.6 m ahead), and a range of course numbers. Reserve disjoint numbers for testing.
+
+Use e.g. ``lines@0.25+800:60-62`` to generate routes 860-862 using the same horizontal paths, turns and
+landing points as 60-62 with a quarter of their relief above the slab. A factor of zero removes the boxes.
+Keep all variants of a given seed in the same split.
 
 Links every file of the first folder into the second, then adds, at the levels 0.6 to 1.2:
 
@@ -92,7 +96,7 @@ def fits(course, half):
     return all(np.hypot(*row[:2]) <= half - 0.3 - 1.5 for row in poses)
 
 
-def line(rng, level, floor, top, half, count=5, near=(1.2, 2.0)):
+def line(rng, level, floor, top, half, scale, count=5, near=(1.2, 2.0)):
     """``count`` boxes in a row: onto each and down its far side, the way turning by up to 20 degrees at each. The
     near face of each box lies ``near`` [m] ahead of the pose before it."""
     heading = rng.uniform(-0.2, 0.2)
@@ -103,6 +107,7 @@ def line(rng, level, floor, top, half, count=5, near=(1.2, 2.0)):
         ahead = rotate([1.0, 0.0], heading)
         depth, width = rng.uniform(0.7, 2.4), rng.uniform(1.4, 2.2)
         height = STEP * float(level) * rng.uniform(0.6, 1.0)
+        height = SLAB + scale * (height - SLAB)
         # The near face 1.2 to 2.0 m ahead, so that faces are 2 to 3 m apart with the landing in front of the last.
         face = at + rng.uniform(*near) * ahead
         boxes.append(box(face + 0.5 * depth * ahead, (depth, width), height, heading))
@@ -112,7 +117,7 @@ def line(rng, level, floor, top, half, count=5, near=(1.2, 2.0)):
     return boxes, poses
 
 
-def tower(rng, level, floor, top, half):
+def tower(rng, level, floor, top, half, scale):
     """Four boxes on a grid, each a step higher than the last, beside it to the left, ahead or to the right."""
     direction = 0  # Quarter turns from +x.
     cells = [(0, 0)]
@@ -129,18 +134,20 @@ def tower(rng, level, floor, top, half):
     heading = 0.0
     start = centres[0] - (0.5 * CELL + 1.4) * rotate([1.0, 0.0], heading)
     poses, boxes, height = [pose(floor, start, SLAB, heading)], [], 0.0
+    surface = SLAB
     for k, centre in enumerate(centres):
         if k:
             way = centre - centres[k - 1]
             new = np.arctan2(way[1], way[0])
             if abs(np.angle(np.exp(1j * (new - heading)))) > 0.1:
                 # Turn on the middle of the box below, facing the next.
-                poses.append(pose(floor, centres[k - 1], height, new))
+                poses.append(pose(floor, centres[k - 1], surface, new))
             heading = new
         height += STEP * float(level) * rng.uniform(0.6, 1.0)
-        boxes.append(box(centre, (CELL, CELL), height, 0.0))
+        surface = SLAB + scale * (height - SLAB)
+        boxes.append(box(centre, (CELL, CELL), surface, 0.0))
         entry = centre - 0.5 * CELL * rotate([1.0, 0.0], heading)
-        poses.append(pose(top, entry + 0.5 * rotate([1.0, 0.0], heading), height, heading))
+        poses.append(pose(top, entry + 0.5 * rotate([1.0, 0.0], heading), surface, heading))
     return boxes, poses
 
 
@@ -161,9 +168,20 @@ sets = []
 for part in (sys.argv[4] if len(sys.argv) > 4 else "lines:60-69,towers:70-79").split(","):
     kind, numbers = part.split(":")
     low, high = (int(n) for n in numbers.split("-"))
-    sets.append((kind, range(low, high + 1)))
-for _, numbers in sets:
+    kind, _, variant = kind.partition("@")
+    scale, offset = 1.0, 0
+    if variant:
+        factor, shift = variant.split("+")
+        scale, offset = float(factor), int(shift)
+        if not 0 <= scale <= 1 or offset <= 0:
+            raise ValueError("Expected a height factor in [0, 1] and a positive course number offset")
+    sets.append((kind, range(low + offset, high + offset + 1), scale, offset))
+numbers_used = set()
+for _, numbers, _, _ in sets:
     for number in numbers:
+        if number in numbers_used:
+            raise ValueError(f"Duplicate output course {number}")
+        numbers_used.add(number)
         for level in LEVELS:
             for ext in ("json", "csv"):
                 name = f"climb_{number}_z{level}.{ext}"
@@ -182,9 +200,9 @@ for level in LEVELS:
     floor, top = rows[0].copy(), rows[GOAL_FRAME].copy()
     floor[2] -= SLAB
     top[2] -= lift
-    for kind, numbers in sets:
+    for kind, numbers, scale, offset in sets:
         for number in numbers:
-            rng = np.random.default_rng([number, int(round(10 * float(level)))])
+            rng = np.random.default_rng([number - offset, int(round(10 * float(level)))])
             make = {
                 "lines": line,
                 "towers": tower,
@@ -194,10 +212,11 @@ for level in LEVELS:
                 "lines1near": lambda *a: line(*a, count=1, near=(0.4, 0.6)),
             }[kind]
             for _ in range(100000):
-                course = make(rng, level, floor, top, 0.5 * tile)
+                course = make(rng, level, floor, top, 0.5 * tile, scale)
                 if course is not None and fits(course := centred(course), 0.5 * tile):
                     break
             else:
                 raise RuntimeError(f"climb_{number} z{level}: no {kind} course fits the tile")
-            write(folder, number, level, clip["fps"], course[1], course[0], tile)
-print(folder, ", ".join(f"{kind} climb_{n[0]}-{n[-1]}" for kind, n in sets), "levels", LEVELS)
+            boxes, poses = course
+            write(folder, number, level, clip["fps"], poses, boxes if scale else [], tile)
+print(folder, ", ".join(f"{kind} climb_{n[0]}-{n[-1]}" for kind, n, _, _ in sets), "levels", LEVELS)

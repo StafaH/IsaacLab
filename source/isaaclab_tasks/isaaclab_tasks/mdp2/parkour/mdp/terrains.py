@@ -63,10 +63,10 @@ class CompactTerrainGenerator(TerrainGenerator):
         key = hash(vertices[np.lexsort(vertices.T[::-1])].tobytes())
         if key not in self._tiles:
             i, j = self._places[len(self._tiles)]
-            # The place in the square, less the shift by which the base class centres its strip afterwards.
+            # _get_terrain_mesh already centres each tile. Undo only the final shift of the entire strip.
             transform = np.eye(4)
-            transform[0, -1] = (i - 0.5) * self.cfg.size[0] + 0.5 * self.cfg.num_rows * self.cfg.size[0]
-            transform[1, -1] = (j - 0.5) * self.cfg.size[1] + 0.5 * self.cfg.num_cols * self.cfg.size[1]
+            transform[0, -1] = (i + 0.5 * self.cfg.num_rows) * self.cfg.size[0]
+            transform[1, -1] = (j + 0.5 * self.cfg.num_cols) * self.cfg.size[1]
             mesh.apply_transform(transform)
             self.terrain_meshes.append(mesh)
             self._tiles[key] = origin + transform[:3, -1]

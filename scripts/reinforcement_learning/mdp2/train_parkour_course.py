@@ -203,6 +203,11 @@ parser.add_argument("--clip_report", action="store_true", help="Print each clip'
 parser.add_argument(
     "--progress", type=float, default=0.0, help="Reward per metre a goal world's root comes closer to its goal"
 )
+parser.add_argument(
+    "--teacher_world_height",
+    action="store_true",
+    help="Use world height for a pretrained tracker with a terrain-relative student",
+)
 parser.add_argument("--teacher", default=None, help="Path of a tracker whose actions the tracking worlds imitate")
 parser.add_argument("--imitation", type=float, default=1.0, help="Weight of the distance to the teacher's actions")
 parser.add_argument("--distill", default=None, help="Path of a full policy whose actions every training world imitates")
@@ -973,7 +978,11 @@ def distill_weights(k):
 def teacher_actions(obs, rows=slice(0, T)):
     """Return the actions with which the policy sets the joint targets of the teacher, in the training worlds."""
     reference = obs["critic"][rows, -REFERENCE:]
-    correction = teacher.actor(teacher.obs(torch.cat([obs["critic"][rows, : FULL - ACTIONS], reference], dim=-1)))
+    inputs = torch.cat([obs["critic"][rows, : FULL - ACTIONS], reference], dim=-1)
+    if args.teacher_world_height:
+        # The first full observation is root height. Preserve the student's terrain-relative observations.
+        inputs[:, 0] = robot.data.root_link_pose_w.torch[rows, 2]
+    correction = teacher.actor(teacher.obs(inputs))
     return (reference[:, moved] + RESIDUAL * correction - default_joint_pos) / SCALE
 
 
