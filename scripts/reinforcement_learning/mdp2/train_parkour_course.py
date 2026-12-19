@@ -273,9 +273,14 @@ parser.add_argument(
     "--lead_in", type=float, default=0.0, help="Signed approach offset along the reverse goal heading [m]"
 )
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
+parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
-if args.climber and (not args.frozen or args.actor != "full" or args.tracker or args.schedule == "credit"):
-    parser.error("--climber requires a single frozen full goal policy")
+if args.finisher and args.climber:
+    parser.error("Select one handoff mode")
+if (args.climber or args.finisher) and (
+    not args.frozen or args.actor != "full" or args.tracker or args.schedule == "credit"
+):
+    parser.error("A handoff requires a single frozen full goal policy")
 if args.lead_in and (not args.frozen or args.actor != "full" or args.tracker):
     parser.error("--lead_in requires frozen evaluation of a full goal policy")
 if not 0 <= args.first_extra <= 1 or (args.first_extra and args.starts in ("sgs", "frontier")):
@@ -1078,9 +1083,12 @@ if args.lead_in:
 
 
 climber = None
-if args.climber:
+if args.finisher:
+    balance_mix = zeros(N)
+    goal_columns = next(item.columns for item in env.mdp.spec().observations["policy"] if item.name == "goal")
+if args.climber or args.finisher:
     climber = Agent(obs["policy"].shape[1], ACTIONS, args.hidden, args.init_std, obs["critic"].shape[1]).to(DEVICE)
-    climber.load_state_dict(torch.load(args.climber, map_location=DEVICE, weights_only=True))
+    climber.load_state_dict(torch.load(args.climber or args.finisher, map_location=DEVICE, weights_only=True))
     climber.eval()
 
 
@@ -1090,6 +1098,18 @@ def evaluation_actions(learner, policy_obs, rows):
     if climber is None:
         return action
     remaining = episode[rows, 2] - episode[rows, 0]
+    if args.finisher:
+        # Switch only after an upright arrival on the last leg. Keep simulating with the same action history,
+        # contact limits and deadline. A reset clears the handoff even if the last episode ended mid-blend.
+        stride = episode[rows, 11]
+        final = (stride > 0) & (stride * (stage[rows] + 1) >= remaining)
+        goal = policy_obs[rows, goal_columns]
+        upright = robot.data.root_link_pose_w.torch[rows, 3:5].square().sum(-1) < 0.05
+        arrived = (goal[:, :2].norm(dim=-1) < args.radius) & (goal[:, 2].abs() < 0.15) & upright
+        mix = torch.where(fresh[rows, 0], 0.0, balance_mix[rows])
+        mix = torch.where(final & (arrived | (mix > 0)), (mix + env.step_dt / 0.5).clamp_max(1.0), 0.0)
+        balance_mix[rows] = mix
+        return torch.lerp(action, climber.actor(climber.obs(policy_obs[rows])), mix[:, None])
     entering = (episode[rows, 11] > 0) & (remaining == 4 * episode[rows, 11]) & (stage[rows] == 0)
     return torch.where(entering[:, None], action, climber.actor(climber.obs(policy_obs[rows])))
 
