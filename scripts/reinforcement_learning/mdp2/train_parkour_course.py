@@ -204,6 +204,12 @@ parser.add_argument(
     "--progress", type=float, default=0.0, help="Reward per metre a goal world's root comes closer to its goal"
 )
 parser.add_argument(
+    "--recovery_steps",
+    type=int,
+    default=0,
+    help="Pay positive course progress and waypoint bonuses only if upright this many steps later",
+)
+parser.add_argument(
     "--teacher_world_height",
     action="store_true",
     help="Use world height for a pretrained tracker with a terrain-relative student",
@@ -1025,6 +1031,11 @@ def command(done=None):
 
 goal_distance = torch.full((T,), torch.nan, device=DEVICE)
 goal_stage = torch.zeros(T, device=DEVICE)
+if args.recovery_steps:
+    if args.recovery_steps < 0 or not args.progress:
+        parser.error("--recovery_steps requires a positive delay and --progress")
+    pending_credit = zeros(args.recovery_steps, T)
+    waypoint_bonus = default_weights[rewards.index("waypoint_reached")] * env.step_dt
 # A bank of states that course goal worlds reached on arriving at the waypoint before their goal (on top of a box),
 # and the worlds that start their next step from one: the intermediate states of Success Guided Sampling
 # (arXiv 2610.12465) taken from the policy's own arrivals rather than from clip frames.
@@ -1124,7 +1135,19 @@ def rollout(obs):
             gain = torch.where((gain.abs() > 0.15) | (stage[:T] != goal_stage), torch.zeros_like(gain), gain)
             goal_stage.copy_(stage[:T])
             learned = learned.clone()
-            learned[:T] += args.progress * gain * (meta["kind"][:T] == 0).float()
+            shaping = args.progress * gain * (meta["kind"][:T] == 0).float()
+            if args.recovery_steps:
+                # A dive can cross a waypoint just before a fall. Defer its credit until the robot recovers.
+                # Keep negative progress immediate and clear all unpaid rewards across episode boundaries.
+                course = (gap > 0) & (meta["kind"][:T] == 0) & ~reset
+                credit = torch.where(course, shaping.clamp_min(0) + waypoint_bonus * advanced[:T], 0.0)
+                pose = robot.data.root_link_pose_w.torch[:T]
+                up = 1.0 - 2.0 * pose[:, 3:5].square().sum(-1)
+                pending_credit.masked_fill_(reset[None], 0.0)
+                shaping = shaping - credit + pending_credit[0] * (up > 0.8)
+                pending_credit.copy_(pending_credit.roll(-1, dims=0))
+                pending_credit[-1].copy_(credit)
+            learned[:T] += shaping
             goal_distance.copy_(torch.where(reset, torch.nan, distance))
         if args.bank:
             data = robot.data
@@ -1499,6 +1522,8 @@ if args.trace:
     }
     contact_sensor = env.scene["contact_forces"]
     obs = env.reset()[0]
+    # The explicit reset starts a new episode in every world, including those mid-stride in the last rollout.
+    fresh.fill_(True)
     with torch.no_grad():
         for _ in range(args.video_steps):
             actions[:T] = 0.0

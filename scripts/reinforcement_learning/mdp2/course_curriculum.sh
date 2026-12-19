@@ -5,6 +5,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 # Run course_curriculum.sh RUN_ROOT prepare once, then RUN_ROOT {fixed|joint|goal} SEED [test pair 0-3]
+# Set RECOVERY_STEPS to delay course rewards. Set WALKER to a world-height checkpoint to initialize from walking.
+# Use the same variables for frozen evaluation to select the corresponding checkpoint.
 # RUN_ROOT contains the v15 teacher and v20/motions described in allocation_study.sh.
 set -euo pipefail
 root=$1 arm=$2
@@ -18,7 +20,10 @@ if [[ $arm == prepare ]]; then
     exit
 fi
 seed=$3
+height=terrain
 prefix=$out/${arm}_s$seed
+if [[ -n ${RECOVERY_STEPS:-} ]]; then prefix=${prefix}_r$RECOVERY_STEPS; fi
+if [[ -n ${WALKER:-} ]]; then height=world; prefix=${prefix}_walk; fi
 opts=(--share 0.25)
 case "$arm" in
     fixed) ;;
@@ -33,11 +38,13 @@ if [[ -n ${4:-} ]]; then
     opts=(--share 0 --load "$prefix.pt" --frozen --first_episode --ladder 0,4 --segment 12 --deadline total
           --seed 91 --num_envs 64 --eval_envs 4096 --iterations 400 --log_interval 400 --out "$prefix.test$4.json")
 else
+    if [[ -n ${RECOVERY_STEPS:-} ]]; then opts+=(--recovery_steps "$RECOVERY_STEPS"); fi
+    if [[ -n ${WALKER:-} ]]; then opts+=(--load "$WALKER" --lr 0.0002 --max_lr 0.0005 --kl 0.04); fi
     opts+=(--seed "$seed" --num_envs 4096 --eval_envs 1024 --iterations "${UPDATES:-6000}" --log_interval 100
            --save "$prefix.pt" --out "$prefix.json")
 fi
 uv run --no-sync python "$scripts/train_parkour_course.py" \
-    --gains stiff --residual_rad 0.5 --ema 0.5 --damping 0.1 --hidden 512 256 128 --actor full --root_height terrain \
+    --gains stiff --residual_rad 0.5 --ema 0.5 --damping 0.1 --hidden 512 256 128 --actor full --root_height "$height" \
     --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --hard 1 --impact_limit 1500 --contact_grace 10 \
     --clips 0,5,22,23 --levels 0.8 --goals up,down --down_clips 0,5 --down_start top \
     --courses "960,961,970,971,860,861,870,871,760,761,770,771,60,61,70,71,450,451,$split" --holdout_clips "$split" \
