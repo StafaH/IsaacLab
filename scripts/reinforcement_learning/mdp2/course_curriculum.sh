@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-# Run course_curriculum.sh RUN_ROOT prepare once, then RUN_ROOT {fixed|joint|task|goal|student} SEED [test pair 0-3]
+# Run course_curriculum.sh RUN_ROOT prepare once, then RUN_ROOT {fixed|joint|task|goal|student|adaptive} SEED [test pair 0-3]
 # Set RECOVERY_STEPS to delay course rewards. Set WALKER to a world-height checkpoint to initialize from walking.
 # Set SMALL_STEPS=1 for the finer height progression and per-foot shaping, including during prepare.
 # Use HOLD=6 to train balance during a longer final segment. Frozen evaluation always uses the full deadline.
@@ -14,6 +14,7 @@
 # ASCENT=4 isolates horizontal courses. ASCENT=5 adds back six towers and trains with the full deadline.
 # ASCENT=6 mixes single-box approaches and landings with full routes.
 # ASCENT=7 trains on both families. The student arm uses WALKER for lines and TOWER for ascents during training.
+# ASCENT=8 adds diverse full routes and intermediate tower heights. Use adaptive to vary clip and task shares.
 # Set TRANSITION_WEIGHT to prioritize joining adjacent legs with poor transfer from standing starts.
 # Use the same variables for frozen evaluation to select the corresponding checkpoint.
 # RUN_ROOT contains the v15 teacher and v20/motions described in allocation_study.sh.
@@ -49,7 +50,7 @@ if [[ ${ASCENT:-0} == 2 ]]; then
     controls=1363,1373,763,773,1463,1473
     share=0.1
 fi
-if [[ ${ASCENT:-0} =~ ^[34567]$ ]]; then
+if [[ ${ASCENT:-0} =~ ^[345678]$ ]]; then
     version=v29
     sets+=',lines@0.68+1400:60-65,towers@0.68+1400:70-75,lines@0.83+1500:60-65,towers@0.83+1500:70-75'
     sets+=',lines@0.92+1600:60-65,towers@0.92+1600:70-75'
@@ -68,7 +69,7 @@ elif [[ ${ASCENT:-0} == 5 ]]; then
     recipe+=(--deadline total)
     share=0.05
 fi
-if [[ ${ASCENT:-0} =~ ^[67]$ ]]; then
+if [[ ${ASCENT:-0} =~ ^[678]$ ]]; then
     version=v34
     sets+=',lines1:2001-2006,lines1:2009-2009,lines1:2016-2016,lines1:2018-2018,lines1:2020-2020'
     sets+=',lines1:2023-2024,lines1:2026-2026,lines1:2029-2029,lines1:2036-2036,lines1:2038-2038'
@@ -76,11 +77,17 @@ if [[ ${ASCENT:-0} =~ ^[67]$ ]]; then
     controls=2026,2029,2036,2038,1563,1663
     share=0.05
 fi
-if [[ ${ASCENT:-0} == 7 ]]; then
+if [[ ${ASCENT:-0} =~ ^[78]$ ]]; then
     version=v35
     train=2001,2002,2003,2004,2005,2006,1560,1570,1660,1670,60,70,61,71,64,74,65,75,1561,1571,1661,1671
     controls=1463,1473,1563,1573,1663,1673
     share=0.1
+fi
+if [[ ${ASCENT:-0} == 8 ]]; then
+    version=v37
+    sets+=",lines:3000-3011,towers:3020-3031,towers@0.90+100:3020-3027"
+    train=2002,2003,2004,2005,2023,2024,60,61,64,65,70,71,74,75
+    for route in {3000..3011} {3020..3031} {3120..3127}; do train+=",$route"; done
 fi
 if [[ -n ${HOLD:-} ]]; then recipe+=(--segment 12 --hold "$HOLD"); fi
 if [[ -n ${LANDING:-} ]]; then recipe+=(--landing "$LANDING"); fi
@@ -104,7 +111,12 @@ if [[ -n ${WALKER:-} ]]; then height=world; prefix=${prefix}_walk; fi
 opts=(--share "$share")
 case "$arm" in
     fixed) ;;
-    student) if [[ -z ${4:-} ]]; then opts+=(--distill "${WALKER:?}" --tower_expert "${TOWER:?}" --distill_half 0.5); fi ;;
+    student | adaptive)
+        if [[ -z ${4:-} ]]; then
+            opts+=(--distill "${WALKER:?}" --tower_expert "${TOWER:?}" --distill_half 0.5)
+            if [[ $arm == adaptive ]]; then opts+=(--schedule deficit --allocation deficit --gate); fi
+        fi
+        ;;
     task) opts+=(--allocation deficit --gate) ;;
     joint) opts+=(--schedule deficit --allocation deficit --gate) ;;
     goal) opts=(--share 0) ;;
