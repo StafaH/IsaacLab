@@ -20,6 +20,12 @@ if [[ ${REPLICATION:-0} == 1 ]]; then
     sets=lines:4000-4023,towers:4100-4123
     courses=$(seq -s, 4000 4023),$(seq -s, 4100 4123)
 fi
+# REPLICATION=2 reserves a fresh split after training decisions on the first replication.
+if [[ ${REPLICATION:-0} == 2 ]]; then
+    version=v41 seed=105 worlds=3136 split=--confirmation
+    sets=lines:5000-5023,towers:5100-5123
+    courses=$(seq -s, 5000 5023),$(seq -s, 5100 5123)
+fi
 export PARKOUR_MOTIONS="$1/$version/motions" PARKOUR_TILE=24 PARKOUR_SIM_DT=0.0083333333 PARKOUR_DECIMATION=4
 if [[ $2 == prepare ]]; then
     uv run --no-sync python "$scripts/make_long_courses.py" "$1/v20/motions" "$PARKOUR_MOTIONS" 24 \

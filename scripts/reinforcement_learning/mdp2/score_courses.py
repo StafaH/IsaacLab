@@ -57,11 +57,14 @@ if __name__ == "__main__":
     split = parser.add_mutually_exclusive_group()
     split.add_argument("--audit", action="store_true")
     split.add_argument("--replication", action="store_true")
+    split.add_argument("--confirmation", action="store_true", help="Use the second set of 48 layouts")
     options = parser.parse_args()
     start, count = (560, 8) if options.audit else (460, 4)
     tower_start = start + 10
     if options.replication:
         start, tower_start, count = 4000, 4100, 24
+    if options.confirmation:
+        start, tower_start, count = 5000, 5100, 24
     for family, number in (("Lines", start), ("Towers", tower_start)):
         print(family)
         reference = score(options.reports[0], number, count)
