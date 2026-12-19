@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-# Run course_curriculum.sh RUN_ROOT prepare once, then RUN_ROOT {fixed|joint|goal} SEED [test pair 0-3]
+# Run course_curriculum.sh RUN_ROOT prepare once, then RUN_ROOT {fixed|joint|task|goal} SEED [test pair 0-3]
 # Set RECOVERY_STEPS to delay course rewards. Set WALKER to a world-height checkpoint to initialize from walking.
 # Set SMALL_STEPS=1 for the finer height progression and per-foot shaping, including during prepare.
 # Use HOLD=6 to train balance during a longer final segment. Frozen evaluation always uses the full deadline.
@@ -18,11 +18,21 @@ train=960,961,970,971,860,861,870,871,760,761,770,771,60,61,70,71,450,451
 controls=963,973,863,873,763,773
 version=v24
 recipe=(--first_extra 0.25 --failed 0.5 --progress 10)
-if [[ ${SMALL_STEPS:-0} == 1 ]]; then
+if [[ ${SMALL_STEPS:-0} == 1 && ${ASCENT:-0} != 1 ]]; then
     version=v25
     sets+=',lines@0.10+1000:60-63,towers@0.10+1000:70-73,lines@0.17+1100:60-63,towers@0.17+1100:70-73'
     train=960,970,1060,1070,1160,1170,860,870,760,770,60,70,1061,1071,1161,1171,861,871
     controls=1063,1073,1163,1173,863,873
+    recipe=(--starts frontier --failed 0.75 --progress 5 --foot_clearance 12 --upright 3)
+fi
+# Continue from a small-step policy using the same seed geometries at progressively higher relief.
+if [[ ${ASCENT:-0} == 1 ]]; then
+    version=v27
+    sets+=',lines@0.17+1100:60-63,towers@0.17+1100:70-73,lines@0.33+1200:60-63,towers@0.33+1200:70-73'
+    sets+=',lines@0.42+1300:60-63,towers@0.42+1300:70-73,lines@0.68+1400:60-63,towers@0.68+1400:70-73'
+    sets+=',lines@0.83+1500:60-63,towers@0.83+1500:70-73'
+    train=1160,1170,860,870,1260,1270,1360,1370,760,770,1460,1470,1560,1570,60,70,1261,1271
+    controls=863,873,1263,1273,763,773
     recipe=(--starts frontier --failed 0.75 --progress 5 --foot_clearance 12 --upright 3)
 fi
 if [[ -n ${HOLD:-} ]]; then recipe+=(--segment 12 --hold "$HOLD"); fi
@@ -43,6 +53,7 @@ if [[ -n ${WALKER:-} ]]; then height=world; prefix=${prefix}_walk; fi
 opts=(--share 0.25)
 case "$arm" in
     fixed) ;;
+    task) opts+=(--allocation deficit --gate) ;;
     joint) opts+=(--schedule deficit --allocation deficit --gate) ;;
     goal) opts=(--share 0) ;;
     *) exit 2 ;;
