@@ -9,6 +9,7 @@
 # Set SMALL_STEPS=1 for the finer height progression and per-foot shaping, including during prepare.
 # Use HOLD=6 to train balance during a longer final segment. Frozen evaluation always uses the full deadline.
 # Use ASCENT=1 for taller obstacles, then ASCENT=2 to focus on the taller half with 10% tracking.
+# ASCENT=3 adds more full-height training layouts and the last intermediate heights.
 # Use the same variables for frozen evaluation to select the corresponding checkpoint.
 # RUN_ROOT contains the v15 teacher and v20/motions described in allocation_study.sh.
 set -euo pipefail
@@ -19,7 +20,7 @@ train=960,961,970,971,860,861,870,871,760,761,770,771,60,61,70,71,450,451
 controls=963,973,863,873,763,773
 version=v24
 recipe=(--first_extra 0.25 --failed 0.5 --progress 10)
-if [[ ${SMALL_STEPS:-0} == 1 && ${ASCENT:-0} != 1 ]]; then
+if [[ ${SMALL_STEPS:-0} == 1 && ${ASCENT:-0} == 0 ]]; then
     version=v25
     sets+=',lines@0.10+1000:60-63,towers@0.10+1000:70-73,lines@0.17+1100:60-63,towers@0.17+1100:70-73'
     train=960,970,1060,1070,1160,1170,860,870,760,770,60,70,1061,1071,1161,1171,861,871
@@ -41,6 +42,15 @@ if [[ ${ASCENT:-0} == 2 ]]; then
     version=v28
     train=1260,1270,1360,1370,760,770,1460,1470,1560,1570,60,70,1361,1371,761,771,1461,1471
     controls=1363,1373,763,773,1463,1473
+    share=0.1
+fi
+if [[ ${ASCENT:-0} == 3 ]]; then
+    version=v29
+    sets+=',lines@0.68+1400:60-65,towers@0.68+1400:70-75,lines@0.83+1500:60-65,towers@0.83+1500:70-75'
+    sets+=',lines@0.92+1600:60-65,towers@0.92+1600:70-75'
+    train=760,770,1460,1470,1560,1570,1660,1670,60,70,61,71,64,74,65,75,1461,1471,1561,1571,1661,1671
+    controls=1463,1473,1563,1573,1663,1673
+    recipe=(--starts frontier --failed 0.75 --progress 5 --foot_clearance 12 --upright 3)
     share=0.1
 fi
 if [[ -n ${HOLD:-} ]]; then recipe+=(--segment 12 --hold "$HOLD"); fi
@@ -66,16 +76,19 @@ case "$arm" in
     goal) opts=(--share 0) ;;
     *) exit 2 ;;
 esac
+# Six clip tasks and eight validation tasks in addition to the training courses.
+IFS=, read -ra routes <<< "$train"
+worlds=$((32 * (14 + ${#routes[@]})))
 split=$controls,63,73
 if [[ -n ${4:-} ]]; then
     [[ $4 =~ ^[0-3]$ ]] || exit 2
     split=$controls,46$4,47$4
     opts=(--share 0 --load "$prefix.pt" --frozen --first_episode --ladder 0,4 --segment 12 --deadline total
-          --seed 91 --num_envs 64 --eval_envs 4096 --iterations 400 --log_interval 400 --out "$prefix.test$4.json")
+          --seed 91 --num_envs 64 --eval_envs "$((4 * worlds))" --iterations 400 --log_interval 400 --out "$prefix.test$4.json")
 else
     if [[ -n ${RECOVERY_STEPS:-} ]]; then opts+=(--recovery_steps "$RECOVERY_STEPS"); fi
     if [[ -n ${WALKER:-} ]]; then opts+=(--load "$WALKER" --lr 0.0002 --max_lr 0.0005 --kl 0.04); fi
-    opts+=(--seed "$seed" --num_envs 4096 --eval_envs 1024 --iterations "${UPDATES:-6000}" --log_interval 100
+    opts+=(--seed "$seed" --num_envs 4096 --eval_envs "$worlds" --iterations "${UPDATES:-6000}" --log_interval 100
            --save "$prefix.pt" --out "$prefix.json")
 fi
 uv run --no-sync python "$scripts/train_parkour_course.py" \
