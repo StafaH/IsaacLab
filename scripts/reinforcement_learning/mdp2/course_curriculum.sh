@@ -56,6 +56,7 @@ if [[ ${ASCENT:-0} == 3 ]]; then
 fi
 if [[ -n ${HOLD:-} ]]; then recipe+=(--segment 12 --hold "$HOLD"); fi
 if [[ -n ${LANDING:-} ]]; then recipe+=(--landing "$LANDING"); fi
+if [[ -n ${TRANSITION_WEIGHT:-} ]]; then recipe+=(--transition_weight "$TRANSITION_WEIGHT"); fi
 out=${STUDY_DIR:-$root/$version}
 export PARKOUR_MOTIONS=$out/motions PARKOUR_TILE=24 PARKOUR_SIM_DT=0.0083333333 PARKOUR_DECIMATION=4
 mkdir -p "$out"
@@ -69,6 +70,7 @@ height=terrain
 prefix=$out/${arm}_s$seed
 if [[ -n ${HOLD:-} ]]; then prefix=${prefix}_hold$HOLD; fi
 if [[ -n ${LANDING:-} ]]; then prefix=${prefix}_land$LANDING; fi
+if [[ -n ${TRANSITION_WEIGHT:-} ]]; then prefix=${prefix}_gap$TRANSITION_WEIGHT; fi
 if [[ -n ${RECOVERY_STEPS:-} ]]; then prefix=${prefix}_r$RECOVERY_STEPS; fi
 if [[ -n ${WALKER:-} ]]; then height=world; prefix=${prefix}_walk; fi
 opts=(--share "$share")

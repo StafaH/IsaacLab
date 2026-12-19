@@ -93,6 +93,12 @@ parser.add_argument(
     choices=["uniform", "loss", "sgs", "frontier"],
     help="Frames and waypoints that worlds start on",
 )
+parser.add_argument(
+    "--transition_weight",
+    type=float,
+    default=0.0,
+    help="With frontier starts, prioritize transitions that succeed from rest but fail on arrival",
+)
 parser.add_argument("--sgs_history", type=int, default=100, help="Outcomes that a start of a course keeps")
 parser.add_argument("--sgs_target", type=float, default=0.66, help="Success at which SGS draws a start most")
 parser.add_argument("--sgs_kappa", type=float, default=5.0, help="Concentration of the kernel of SGS")
@@ -539,10 +545,13 @@ sgs_next, sgs_running = (torch.full((T,), -1, dtype=torch.long, device=DEVICE) f
 
 # Conditional on a course, prioritize starts where reaching the next waypoint is uncertain.
 # A prior of one pass and one failure keeps unvisited starts eligible.
+if args.transition_weight < 0 or (args.transition_weight and args.starts != "frontier"):
+    parser.error("--transition_weight must be nonnegative and requires --starts frontier")
 if args.starts == "frontier":
     valid_start = torch.arange(WMAX, device=DEVICE)[None] < WAYPOINTS[:, None]
     start_weights = valid_start.float()
-    start_counts = zeros(2, TASKS * WMAX)
+    start_counts = zeros(3, TASKS * WMAX)
+    transition_gap = zeros(TASKS, WMAX)
     initial_slot = torch.zeros(T, dtype=torch.long, device=DEVICE)
     pending_slot = torch.zeros_like(initial_slot)
 
@@ -1284,6 +1293,9 @@ def rollout(obs):
             passed = (reached[:T] + success[:T]) > 0
             start_counts[0].index_add_(0, initial_slot, done[:T].float())
             start_counts[1].index_add_(0, initial_slot, (done[:T] & passed).float())
+            if args.transition_weight:
+                linked = (reached[:T] + success[:T]) >= 2
+                start_counts[2].index_add_(0, initial_slot, (done[:T] & linked).float())
         if args.starts == "sgs":
             sgs_record(done[:T], success[:T])
         length.mul_(1.0 - done.float())
@@ -1325,7 +1337,18 @@ def schedule(k):
         stretch_shares.copy_(lost / lost.sum(1, keepdim=True))
     if args.starts == "frontier":
         p = ((start_counts[1] + 1) / (start_counts[0] + 2)).view(TASKS, WMAX)
-        start_weights.copy_(valid_start * (0.05 + 4 * p * (1 - p)))
+        priority = 0.05 + 4 * p * (1 - p)
+        if args.transition_weight:
+            # Compare the next leg from its standing reset with the same leg after a real arrival.
+            # Sample the preceding leg so the learner encounters its own incoming poses and velocities.
+            # Weight by arrival probability and shrink differences with few observations.
+            arrivals = start_counts[1].view(TASKS, WMAX)
+            conditional = ((start_counts[2] + 1) / (start_counts[1] + 2)).view(TASKS, WMAX)
+            confidence = arrivals / (arrivals + 16.0)
+            gap = (p[:, 1:] - conditional[:, :-1]).clamp_min(0.0)
+            transition_gap[:, :-1] = valid_start[:, 1:] * gap * confidence[:, :-1]
+            priority += args.transition_weight * p * transition_gap
+        start_weights.copy_(valid_start * priority)
         start_counts.mul_(1.0 - args.smooth)
     if args.schedule == "progress":
         # The share falls from one to its final value as the tracking worlds stop losing their clips.
@@ -1451,6 +1474,7 @@ for k in range(1, args.iterations + 1):
             ).tolist(),
             "task_shares": task_shares.tolist(),
             "transitions_by_task": transition_counts.tolist(),
+            "transition_gap": transition_gap.tolist() if args.transition_weight else None,
             "start_weights": start_weights.tolist() if args.starts == "frontier" else None,
             "stretch_shares": stretch_shares.tolist() if args.starts in ("frontier", "loss") else None,
             "std": learners[leader].agent.log_std.exp().mean().item(),
