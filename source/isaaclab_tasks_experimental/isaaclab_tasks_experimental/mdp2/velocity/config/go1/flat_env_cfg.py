@@ -12,22 +12,14 @@ from isaaclab.utils import configclass, replace
 
 from isaaclab_assets.robots.unitree import UNITREE_GO1_CFG
 
-from ... import velocity_env_cfg as shared
 from ...velocity_env_cfg import (
-    VELOCITY_TASK,
     FlatVelocityEnvCfg,
     FlatVelocityPhysicsCfg,
     FlatVelocitySceneCfg,
-    contact_forces,
     joints,
     robot,
 )
-
-base = robot.bodies("trunk")
-_ACTION_RATE = VELOCITY_TASK.rewards.action_rate_l2
-_BASE_CONTACT = VELOCITY_TASK.terminations.base_contact
-_BASE_MASS = VELOCITY_TASK.events.add_base_mass
-_BASE_COM = VELOCITY_TASK.events.base_com
+from ..unitree import UnitreeFlatTaskCfg
 
 _FLAT_DEFAULTS = FlatVelocityEnvCfg()
 _FLAT_MJWARP = FlatVelocityPhysicsCfg().newton_mjwarp
@@ -40,30 +32,8 @@ class ActionsCfg:
 
 
 @configclass
-class RewardsCfg(shared.RewardsCfg):
-    action_rate_l2 = replace(_ACTION_RATE, weight=-0.01)
-
-
-@configclass
-class TerminationsCfg(shared.TerminationsCfg):
-    base_contact = replace(_BASE_CONTACT, inputs={**_BASE_CONTACT.inputs, "body_ids": contact_forces.bodies("trunk")})
-
-
-@configclass
-class EventsCfg(shared.EventsCfg):
-    add_base_mass = replace(_BASE_MASS, inputs={**_BASE_MASS.inputs, "body_ids": base})
-    base_com = replace(_BASE_COM, inputs={**_BASE_COM.inputs, "body_ids": base})
-
-
-@configclass
-class UnitreeGo1FlatTaskCfg(shared.VelocityTaskCfg):
+class UnitreeGo1FlatTaskCfg(UnitreeFlatTaskCfg):
     actions: ActionsCfg = ActionsCfg()
-    rewards: RewardsCfg = RewardsCfg()
-    terminations: TerminationsCfg = TerminationsCfg()
-    events: EventsCfg = EventsCfg()
-
-
-TASK = UnitreeGo1FlatTaskCfg()
 
 
 @configclass
@@ -74,4 +44,4 @@ class UnitreeGo1FlatEnvCfg(FlatVelocityEnvCfg):
     scene: FlatVelocitySceneCfg = FlatVelocitySceneCfg(
         num_envs=4096, env_spacing=2.5, robot=replace(UNITREE_GO1_CFG, prim_path="{ENV_REGEX_NS}/Robot")
     )
-    task: UnitreeGo1FlatTaskCfg = TASK
+    task: UnitreeGo1FlatTaskCfg = UnitreeGo1FlatTaskCfg()
