@@ -20,6 +20,15 @@ class HybridPPO(PPO):
         super().__init__(*args, **kwargs)
         self.kinds, self.num_kinds, self.kind_norm = kinds, num_kinds, kind_norm
 
+        self.buffer["kind"] = kinds.new_empty(self.steps, self.num_envs)
+        self.buffer["discount"] = torch.empty_like(self.buffer["rewards"])
+
+    def record(self, reward, terminated, truncated):
+        """Keep the objective in force when acting, before a reset can change the world's role."""
+        self.buffer["kind"][self.t] = self.kinds
+        self.buffer["discount"][self.t] = self.gamma
+        super().record(reward, terminated, truncated)
+
     def update(self, obs, critic_obs=None):
         agent, buffer, flat, steps = self.agent, self.buffer, self.flat, self.steps
         with torch.no_grad():
@@ -28,20 +37,22 @@ class HybridPPO(PPO):
             last = torch.zeros_like(buffer["rewards"][0])
             for t in reversed(range(steps)):
                 running = 1.0 - buffer["done"][t]
-                delta = buffer["rewards"][t] + self.gamma * buffer["values"][t + 1] * running - buffer["values"][t]
-                last = delta + self.gamma * self.lam * running * last
+                discount = buffer["discount"][t]
+                delta = buffer["rewards"][t] + discount * buffer["values"][t + 1] * running - buffer["values"][t]
+                last = delta + discount * self.lam * running * last
                 advantages[t] = last
             returns = (advantages + buffer["values"][:steps]).reshape(self.batch)
             agent.returns.update(returns)
             flat["returns"].copy_((returns - agent.returns.mean) / agent.returns.var.sqrt())
 
             if self.kind_norm:
-                # Mean and deviation of the advantages of each kind, over the environments that have it.
-                one_hot = torch.nn.functional.one_hot(self.kinds, self.num_kinds).float()
-                count = (one_hot.sum(0) * steps).clamp(min=1.0)
-                mean = (advantages @ one_hot).sum(0) / count
-                deviation = ((advantages.square() @ one_hot).sum(0) / count - mean.square()).clamp(min=0.0).sqrt()
-                advantages = (advantages - mean[self.kinds]) / (deviation[self.kinds] + 1.0e-8)
+                kinds = buffer["kind"].flatten()
+                values = advantages.flatten()
+                group = torch.nn.functional.one_hot(kinds, self.num_kinds).float()
+                count = group.sum(0).clamp(min=1.0)
+                centered = values - ((values @ group) / count)[kinds]
+                deviation = ((centered.square() @ group) / count).sqrt()
+                advantages = centered / (deviation[kinds] + 1.0e-8)
             else:
                 advantages = (advantages - advantages.mean()) / (advantages.std() + 1.0e-8)
             flat["advantages"].copy_(advantages.reshape(self.batch))
