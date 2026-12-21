@@ -128,7 +128,9 @@ def tower(rng, level, floor, top, half, scale):
         turn = rng.choice([-1, 0, 1])
         step = rotate([1.0, 0.0], 0.5 * np.pi * (direction + turn)).round().astype(int)
         cell = (cells[-1][0] + step[0], cells[-1][1] + step[1])
-        if cell in cells:
+        # The robot approaches the first box from the west. A U-turn can otherwise
+        # place the last platform directly over the initial pose on the slab.
+        if cell in cells or cell == (-1, 0):
             return None
         cells.append(cell)
         direction += turn
