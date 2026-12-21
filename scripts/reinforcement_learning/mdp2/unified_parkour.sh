@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+# One student from random initialization. First run RUN_ROOT prepare, then RUN_ROOT METHOD SEED.
+# The run root supplies the frozen clip tracker in v15 and motion files in v20/motions.
+set -euo pipefail
+root=$1 method=$2
+scripts=$(dirname "$0")
+out=$root/unified
+export PARKOUR_MOTIONS=$out/motions PARKOUR_TILE=24 PARKOUR_SIM_DT=0.0083333333 PARKOUR_DECIMATION=4
+mkdir -p "$out"
+
+# Independent seeds for full training, single boxes, practice and development. All difficulties
+# are present from the first update. No intermediate policy, course teacher or height schedule.
+full=$(seq -s, 6000 6007),$(seq -s, 6100 6107)
+practice=$(seq -s, 6200 6215)
+dev=$(seq -s, 6400 6403),$(seq -s, 6500 6503)
+sets="lines:6000-6015,towers:6100-6115,lines1:6200-6215,lines:6400-6403,towers:6500-6503"
+for i in {0..15}; do
+    # Span flat ground through near-full relief in equal increments.
+    factor=$(awk -v i="$i" 'BEGIN {print i/16}')
+    for family in lines towers; do
+        id=$((6300+i))
+        if [[ $family == towers ]]; then id=$((id+16)); fi
+        sets+=",$family@$factor+1000:$id-$id"
+        practice+=",$((id+1000))"
+    done
+done
+if [[ $method == prepare ]]; then
+    uv run --no-sync python "$scripts/make_long_courses.py" "$root/v20/motions" "$PARKOUR_MOTIONS" 24 "$sets"
+    exit
+fi
+: "${PARKOUR_ROBOT_USD:?}"
+seed=$3
+prefix=$out/${method}_s$seed
+case "$method" in
+    uniform|transfer|progress) opts=(--allocation "$method") ;;
+    deficit) opts=(--allocation deficit --gate --teacher_log "$root/v15/t_mix_lv_cx_frozen.json") ;;
+    *) exit 2 ;;
+esac
+courses=$(seq -s, 6000 6015),$(seq -s, 6100 6115),$practice,$dev
+IFS=, read -ra routes <<< "$courses"
+# Six clip tasks plus all courses. Each gets the same number of complete evaluation ladders.
+eval_worlds=$(( (6 + ${#routes[@]}) * 16 ))
+uv run --no-sync python "$scripts/train_parkour_course.py" \
+    --gains stiff --residual_rad 0.5 --ema 0.5 --damping 0.1 --hidden 512 256 128 --actor full --root_height world \
+    --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --hard 1 --impact_limit 1500 --contact_grace 10 \
+    --clips 0,5,22,23 --levels 0.8 --goals up,down --down_clips 0,5 --down_start top \
+    --courses "$courses" --holdout_clips "$dev" --full_courses "$full" --share 0.07 \
+    --segment 12 --deadline segment --action_rate 0.1 --power 0.3 --starts frontier --transition_weight 3 \
+    --failed 0.75 --progress 5 --foot_clearance 12 --upright 3 --hold 6 --landing 4 --recovery_steps 10 \
+    --teacher "$root/v15/teacher_t_mix_lv_cx.pt" --teacher_world_height \
+    --lr 0.001 --max_lr 0.002 --kl 0.12 --kl_final 0.03 --seed "$seed" --num_envs "${WORLDS:-4096}" \
+    --eval_envs "$eval_worlds" --iterations "${UPDATES:-12000}" --interval "${INTERVAL:-100}" \
+    --log_interval "${INTERVAL:-100}" --save "$prefix.pt" --snapshot_interval 2000 --out "$prefix.json" "${opts[@]}"

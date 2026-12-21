@@ -1,0 +1,83 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+
+"""Select practice tasks using independent on-policy rollouts that start at the beginning of a course."""
+
+import torch
+from torch.nn import functional as F
+
+
+def tournament(scores: torch.Tensor, eligible: torch.Tensor) -> torch.Tensor:
+    """Distribution of the better of two uniform draws with replacement, breaking ties uniformly.
+
+    Run a separate tournament per objective. No temperature, and even a unique last-place
+    task wins when drawn twice. Missing data should tie at the neutral score.
+    """
+    difference = scores[:, :, None] - scores[:, None, :]
+    wins = ((difference.sign() + 1) * eligible[:, None, :]).sum(-1)
+    return (eligible * wins) / eligible.sum(1, keepdim=True).square()
+
+
+def alignment(features: torch.Tensor, ascent: torch.Tensor, family: torch.Tensor) -> torch.Tensor:
+    """Cosine of each practice gradient with the balanced course direction for the last affine layer.
+
+    Rows are [course worlds, practice worlds]. The head gradient of sample i is the outer
+    product of its action-space ascent and hidden features (including the bias). Contract
+    directly with the two target matrices to avoid materializing a Jacobian per sample.
+    """
+    n = family.shape[0]
+    reference = torch.stack([(ascent[:n] * weight[:, None]).T @ features[:n] for weight in family.T])
+    direction = F.normalize(reference.flatten(1), dim=1).sum(0)
+    direction = F.normalize(direction, dim=0).view_as(reference[0])
+    return ((F.normalize(ascent[n:], dim=1) @ direction) * F.normalize(features[n:], dim=1)).sum(1)
+
+
+class CourseTransfer:
+    """Estimate first-order agreement with goal-world PPO before each optimizer update.
+
+    Course worlds always occupy the first columns of the rollout. They contribute to PPO
+    but never vote for themselves in the practice sampler. No evaluation data is used.
+    """
+
+    def __init__(self, learner, targets: torch.Tensor, tower: torch.Tensor, num_tasks: int):
+        self.num_targets = targets.numel()
+        self.family = F.one_hot(tower[targets].long(), 2).float().repeat(learner.steps, 1)
+        self.sources = torch.empty(
+            (learner.steps, learner.num_envs - self.num_targets), device=targets.device, dtype=torch.long
+        )
+        self.total = torch.zeros(2, num_tasks, device=targets.device)
+        self.count = torch.zeros_like(self.total)
+        self.encoder = learner.agent.actor[:-1]
+
+    @torch.no_grad()
+    def observe(self, learner):
+        """Score the rollout at the behavior means, using the current observation normalization."""
+        flat = learner.flat
+        # At the behavior policy the unclipped PPO ratio is one. Include the imitation
+        # gradient only where the tracker actually supplied a label.
+        means = flat["means"]
+        ascent = (flat["actions"] - means) * flat["advantages"][:, None] / learner.old_std.square()
+        ascent *= learner.rl_coef
+        if "targets" in flat:
+            ascent += 2 * learner.imitation_coef * flat["target_weights"][:, None] * (flat["targets"] - means)
+        hidden = self.encoder(learner.agent.obs(flat["obs"]))
+        features = F.pad(hidden, (0, 1), value=1.0)
+
+        def by_role(values):
+            rows = values.view(learner.steps, learner.num_envs, -1)
+            return torch.cat([rows[:, : self.num_targets].flatten(0, 1), rows[:, self.num_targets :].flatten(0, 1)])
+
+        score = alignment(by_role(features), by_role(ascent), self.family)
+        index = self.sources.flatten()
+        self.total.view(-1).index_add_(0, index, score)
+        self.count.view(-1).index_add_(0, index, torch.ones_like(score))
+
+    def read(self) -> torch.Tensor:
+        """Return mean cosine per objective and task since the previous read."""
+        result = self.total / self.count.clamp_min(1)
+        self.total.zero_()
+        self.count.zero_()
+        return result

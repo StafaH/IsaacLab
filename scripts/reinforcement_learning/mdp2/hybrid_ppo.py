@@ -29,7 +29,7 @@ class HybridPPO(PPO):
         self.buffer["discount"][self.t] = self.gamma
         super().record(reward, terminated, truncated)
 
-    def update(self, obs, critic_obs=None):
+    def update(self, obs, critic_obs=None, *, transfer=None):
         agent, buffer, flat, steps = self.agent, self.buffer, self.flat, self.steps
         with torch.no_grad():
             buffer["values"][steps] = self._value(agent.obs(obs), critic_obs)
@@ -57,6 +57,8 @@ class HybridPPO(PPO):
                 advantages = (advantages - advantages.mean()) / (advantages.std() + 1.0e-8)
             flat["advantages"].copy_(advantages.reshape(self.batch))
             self.old_std.copy_(agent.log_std.exp())
+            if transfer is not None:
+                transfer.observe(self)
             self.perms.copy_(torch.rand(self.epochs, self.batch, device=obs.device).argsort(dim=-1))
         self.t = 0
 

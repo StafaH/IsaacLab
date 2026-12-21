@@ -1,0 +1,102 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+
+"""CPU checks for credit assignment when one learner serves several parkour objectives."""
+
+import json
+import runpy
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from course_transfer import CourseTransfer, tournament
+from hybrid_ppo import HybridPPO
+from torch.nn import functional as F
+
+pytestmark = pytest.mark.unit
+
+
+def test_reset_changes_only_future_discounts_and_advantage_groups():
+    kinds = torch.tensor([0, 1])
+    learner = HybridPPO(2, 1, 2, "cpu", hidden=(4,), steps=3, epochs=0, kinds=kinds, lam=1.0)
+    learner.gamma = torch.tensor([0.5, 0.75])
+    with torch.no_grad():
+        for parameter in learner.agent.parameters():
+            parameter.zero_()
+    obs = torch.zeros(2, 2)
+    for t, reward in enumerate([[0.0, 1.0], [2.0, 4.0], [5.0, 7.0]]):
+        learner.act(obs)
+        learner.record(torch.tensor(reward), torch.full((2,), t >= 1), torch.zeros(2, dtype=torch.bool))
+        if t == 1:
+            kinds.copy_(1 - kinds)
+            learner.gamma.copy_(torch.tensor([0.75, 0.5]))
+    learner.update(obs)
+    stats = learner.agent.returns
+    returns = learner.flat["returns"] * stats.var.sqrt() + stats.mean
+    torch.testing.assert_close(returns, torch.tensor([1.0, 4.0, 2.0, 4.0, 5.0, 7.0]))
+    for group in ([0, 2, 5], [1, 3, 4]):
+        advantage = learner.flat["advantages"][group]
+        torch.testing.assert_close(advantage.mean(), torch.tensor(0.0), atol=1e-5, rtol=0)
+        torch.testing.assert_close(advantage.square().mean(), torch.tensor(1.0))
+
+
+def test_practice_scores_match_autograd_with_imitation_and_changing_tasks():
+    """Differentiate the actual actor head for each transition independently of the batched contraction."""
+    torch.manual_seed(31)
+    kinds = torch.tensor([0] * 6 + [1] * 2)
+    learner = HybridPPO(5, 3, 8, "cpu", hidden=(8,), steps=2, epochs=0, kinds=kinds, imitation=True)
+    transfer = CourseTransfer(learner, torch.tensor([0, 1]), torch.tensor([False, True]), 6)
+    transfer.sources.copy_(torch.tensor([[0, 1, 2, 3, 10, 11], [1, 0, 3, 2, 11, 10]]))
+    for _ in range(2):
+        obs = torch.randn(8, 5)
+        learner.act(obs, targets=torch.randn(8, 3), target_weights=kinds.float(), update_stats=False)
+        learner.record(torch.randn(8), torch.zeros(8, dtype=torch.bool), torch.zeros(8, dtype=torch.bool))
+    learner.update(obs, transfer=transfer)
+    flat = learner.flat
+    policy = torch.distributions.Normal(learner.policy(flat["obs"]), learner.agent.log_std.exp())
+    objective = policy.log_prob(flat["actions"]).sum(-1) * flat["advantages"]
+    objective -= flat["target_weights"] * (policy.mean - flat["targets"]).square().sum(-1)
+
+    def direction(loss):
+        gradients = torch.autograd.grad(loss, list(learner.agent.actor[-1].parameters()), retain_graph=True)
+        return F.normalize(torch.cat([g.flatten() for g in gradients]), dim=0)
+
+    reference = F.normalize(direction(objective[0::8].sum()) + direction(objective[1::8].sum()), dim=0)
+    scores = transfer.read().flatten()
+    for task in transfer.sources.unique():
+        rows = (transfer.sources == task).nonzero()
+        cosines = [direction(objective[t * 8 + j + 2]) @ reference for t, j in rows]
+        torch.testing.assert_close(scores[task], torch.stack(cosines).mean(), atol=1e-6, rtol=1e-5)
+
+
+def test_tournament_excludes_held_out_winner_and_splits_ties():
+    scores = torch.tensor([[0.0, 1.0, 1.0, 5.0]])
+    eligible = torch.tensor([[True, True, True, False]])
+    torch.testing.assert_close(tournament(scores, eligible), torch.tensor([[1.0, 4.0, 4.0, 0.0]]) / 9)
+
+
+def test_tower_leaves_room_for_perturbed_start(tmp_path, monkeypatch):
+    """A U-turn used to put the fourth platform around the initial pose on the floor."""
+    source, out = tmp_path / "source", tmp_path / "courses"
+    source.mkdir()
+    poses = np.zeros((148, 7))
+    poses[:, 6] = 1
+    poses[0, 2], poses[-1, 2] = 0.84, 1.6
+    for level in ("0.6", "0.7", "0.8", "0.9", "1.0", "1.1", "1.2"):
+        stem = f"climb_26_z{level}"
+        np.savetxt(source / f"{stem}.csv", poses, delimiter=",")
+        (source / f"{stem}.json").write_text(json.dumps({"fps": 30, "boxes": [{"size": [2, 2, 0.84]}]}))
+    generator = Path(__file__).with_name("make_long_courses.py")
+    monkeypatch.setattr(sys, "argv", [str(generator), str(source), str(out), "24", "towers:4115-4115"])
+    runpy.run_path(str(generator))
+    start = np.loadtxt(out / "climb_4115_z0.8.csv", delimiter=",")[0, :2]
+    platforms = json.loads((out / "climb_4115_z0.8.json").read_text())["boxes"][1:]
+    assert len(platforms) == 4
+    for box in platforms:
+        gap = np.abs(start - box["centre"][:2]) - np.asarray(box["size"][:2]) / 2
+        assert gap.max() > 0.5

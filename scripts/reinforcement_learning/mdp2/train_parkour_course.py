@@ -12,7 +12,9 @@ episode, if the robot stands at the goal. ``--eval_envs`` worlds evaluate: each 
 without exploration noise, and gives no data to the learner. Their starts are the rungs of a ladder: the first frame
 of the task, and frames a quarter, a half, and three quarters of the way to the goal.
 
-``--share`` is the share of the training worlds that track a clip. ``--schedule`` changes it while training.
+``--share`` is the probability of tracking at a reset. With ``--full_courses`` it instead reserves a fixed
+fraction of training worlds for tracking. A quarter of all worlds run the specified training courses
+from the beginning. The rest practice from intermediate states.
 """
 
 import argparse
@@ -26,6 +28,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 import warp as wp
+from course_transfer import CourseTransfer, tournament
 from hybrid_ppo import HybridPPO
 from isaaclab_experimental import mdp2
 from ppo import Agent
@@ -84,7 +87,13 @@ parser.add_argument("--delta", type=float, default=0.15, help="Distance of the s
 parser.add_argument("--move", type=float, default=0.1, help="Change of the share after a trial")
 parser.add_argument("--margin", type=float, default=0.01, help="Lead in success that decides a trial")
 parser.add_argument("--floor", type=float, default=0.05, help="Smallest share of the deficit schedule")
-parser.add_argument("--allocation", default="uniform", choices=["uniform", "deficit"], help="Worlds of the tasks")
+parser.add_argument(
+    "--allocation",
+    default="uniform",
+    choices=["uniform", "deficit", "progress", "transfer"],
+    help="Sampling rule for practice tasks",
+)
+parser.add_argument("--full_courses", default="", help="Training course IDs for fixed full runs from waypoint zero")
 parser.add_argument("--smooth", type=float, default=0.5, help="Weight of the last trial in the success of a task")
 parser.add_argument("--gate", action="store_true", help="Give a kind of world to a task only when it can teach it")
 parser.add_argument(
@@ -260,6 +269,7 @@ parser.add_argument("--hidden", type=int, nargs="+", default=[512, 256, 128])
 parser.add_argument("--log_interval", type=int, default=200)
 parser.add_argument("--out", default=None, help="Path of a JSON file with the log")
 parser.add_argument("--save", default=None, help="Path of a file for the final policy")
+parser.add_argument("--snapshot_interval", type=int, default=0, help="Also save numbered policies every N updates")
 parser.add_argument("--load", default=None, help="Path of a policy to start from")
 parser.add_argument("--frozen", action="store_true", help="Evaluate the loaded policy without training it")
 parser.add_argument(
@@ -278,6 +288,19 @@ parser.add_argument(
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
+if args.allocation == "transfer" and not args.full_courses:
+    parser.error("Transfer allocation requires --full_courses")
+if args.full_courses and (
+    args.schedule != "fixed"
+    or args.replay_allocation
+    or args.late_clips
+    or args.tracker
+    or args.distill
+    or args.frozen
+    or args.starts == "sgs"
+    or not 0 <= args.share < 0.75
+):
+    parser.error("Full runs require fixed roles, no course expert, and tracking share below 0.75")
 if args.finisher and args.climber:
     parser.error("Select one handoff mode")
 if (args.climber or args.finisher) and (
@@ -606,6 +629,26 @@ shares = torch.full((A,), base, device=DEVICE)
 if args.schedule == "credit":
     shares[0], shares[1] = base + args.delta, base - args.delta
 # A reset probability and the resulting fraction of transitions differ when episode lengths vary.
+full_count = 0
+transfer = None
+allocation_score = torch.zeros_like(task_shares)
+if args.full_courses:
+    # Keep all methods on identical budgets. Whole-course worlds use the same goal
+    # objective as practice worlds, but always start on the ground at waypoint zero.
+    ids = [int(c) for c in args.full_courses.split(",")]
+    targets = [i for i, name in enumerate(names) if int(name.split()[0].split("_")[1]) in ids]
+    full_count = T // 4
+    if len(targets) != len(ids) or len(set(ids)) != len(ids) or not full_count or full_count % len(ids):
+        parser.error("Use unique full course IDs at one level, evenly dividing a quarter of the training worlds")
+    if not (seen[targets] & (stride[targets] > 0)).all():
+        parser.error("Only training courses can supply full runs")
+    full_tasks = torch.tensor(targets, device=DEVICE).repeat(full_count // len(targets))
+    is_tower = root_pose[tasks[:, 2], 2] > root_pose[tasks[:, 1], 2] + 0.2
+    if is_tower[full_tasks].sum() * 2 != full_count:
+        parser.error("Provide equal numbers of lines and towers for full runs")
+    fixed_kind = (torch.arange(T, device=DEVICE) >= T - round(T * args.share)).long()
+    full_stats = zeros(3, 2)
+    full_family = is_tower[full_tasks].long()
 transition_counts = torch.zeros((2, TASKS), dtype=torch.long, device=DEVICE)
 replay = {}
 if args.replay_allocation:
@@ -693,9 +736,11 @@ def draw():
     task start on the first frame of the task and on frames a quarter, a half, and three quarters of the way to the
     goal, and, on the last rung, on the first frame, away from where the clip starts.
     """
-    kind = (torch.rand(T, device=DEVICE) < shares[arm[:T]]).long()
+    kind = fixed_kind if full_count else (torch.rand(T, device=DEVICE) < shares[arm[:T]]).long()
     drawn = torch.multinomial(task_shares, T, replacement=True)
     drawn = torch.where(kind == 1, drawn[1], drawn[0])
+    if full_count:
+        drawn[:full_count] = full_tasks
     task = tasks[drawn]
     begin, goal = task[:, 1], task[:, 2]
     way = torch.rand(T, device=DEVICE)
@@ -718,9 +763,11 @@ def draw():
     waypoint = (torch.rand(T, device=DEVICE) * WAYPOINTS[drawn]).long()
     if args.starts == "frontier":
         waypoint = torch.multinomial(start_weights[drawn], 1).squeeze(1)
-        pending_slot.copy_(drawn * WMAX + waypoint)
     if args.first_extra:
         waypoint = torch.where(torch.rand(T, device=DEVICE) < args.first_extra, 0, waypoint)
+    waypoint[:full_count] = 0
+    if args.starts == "frontier":
+        pending_slot.copy_(drawn * WMAX + waypoint)
     on_course = stride[drawn] > 0
     frame = torch.where(on_course, course_start(drawn, waypoint), frame)
     away &= ~on_course | (waypoint == 0)
@@ -801,6 +848,8 @@ for a in range(A):
     ppo.gamma = gamma[train[a]]
     ppo.imitation_coef.fill_(args.imitation)
     learners.append(ppo)
+if args.allocation == "transfer":
+    transfer = CourseTransfer(learners[0], full_tasks, is_tower, TASKS)
 if args.load:
     for ppo in learners:
         ppo.agent.load_state_dict(torch.load(args.load))
@@ -1303,6 +1352,12 @@ def rollout(obs):
         length.add_(1.0)
         success = (terminated & (reward > 10.0)).float()
         task_index = meta["kind"][:T] * TASKS + meta["task"][:T]
+        if transfer is not None:
+            transfer.sources[learners[0].t - 1].copy_(task_index[full_count:])
+        if full_count:
+            ended = done[:full_count].float()
+            distance = (reached[:full_count] + success[:full_count]) / WAYPOINTS[full_tasks]
+            full_stats.index_add_(1, full_family, torch.stack([ended, success[:full_count], ended * distance]))
         transition_counts.view(-1).index_add_(0, task_index, torch.ones_like(task_index))
         index = arm[:T] * 2 + meta["kind"][:T]
         stats["episodes"].view(-1).index_add_(0, index, done[:T].float())
@@ -1371,6 +1426,16 @@ def schedule(k):
     if args.course_credit == "waypoints":
         progress = trial["waypoints"].sum(0) / ended.clamp(min=1.0) / SEGMENTS
         rate = torch.where((stride > 0)[:, None], progress, rate)
+    if args.allocation == "progress":
+        # Absolute change includes forgetting. Clip imitation is assessed from
+        # reference starts, course and goal practice from displaced starts.
+        change = torch.where(ended > 0, (rate - success_rate).abs(), 0.0)
+        signal = torch.stack([change[:, -1], change[:, :-1].mean(1)])
+    elif transfer is not None:
+        signal = transfer.read()
+    if args.allocation in ("progress", "transfer"):
+        allocation_score.lerp_(signal, args.smooth)
+        task_shares.copy_(tournament(allocation_score, kind_seen))
     success_rate.copy_(torch.where(ended > 0.0, torch.lerp(success_rate, rate, args.smooth), success_rate))
     if args.starts in ("loss", "frontier"):
         # An episode that fails from a rung where one from the next rung succeeds is lost between the two: the
@@ -1480,7 +1545,7 @@ for k in range(1, args.iterations + 1):
             kl_begin, kl_end = (float(x) for x in args.kl_decay.split(","))
             decayed = min(max((k / args.iterations - kl_begin) / (kl_end - kl_begin), 0.0), 1.0)
             ppo.kl.fill_(args.kl * (args.kl_final / args.kl) ** decayed)
-        ppo.update(obs["policy"][train[a]], obs["critic"][train[a]])
+        ppo.update(obs["policy"][train[a]], obs["critic"][train[a]], transfer=transfer)
     if style is not None and not args.frozen:
         # Early on, every training world may track: the discriminator learns once goal worlds give transitions.
         fake = torch.cat(style_fake)
@@ -1532,6 +1597,14 @@ for k in range(1, args.iterations + 1):
             # The discriminator's mean output on the clips and on the goal worlds, and the goal worlds' style reward.
             row["style"] = {**style.log, "reward": (style_seen[0] / style_seen[1].clamp(min=1.0)).item()}
             style_seen.zero_()
+        if full_count:
+            row["full/episodes"] = full_stats[0].tolist()
+            row["full/completion"] = (full_stats[1] / full_stats[0].clamp_min(1)).tolist()
+            row["full/progress"] = (full_stats[2] / full_stats[0].clamp_min(1)).tolist()
+            row["tracking_fraction"] = (transition_counts[1].sum() / transition_counts.sum()).item()
+            full_stats.zero_()
+        if args.allocation in ("progress", "transfer"):
+            row["allocation_scores"] = allocation_score.tolist()
         history.append(row)
         rungs = " ".join(f"{value:.2f}" for value in row["eval/rungs"])
         print(
@@ -1580,6 +1653,9 @@ for k in range(1, args.iterations + 1):
                 )
         if args.save:
             torch.save(learners[0].agent.state_dict(), args.save)
+    if args.save and args.snapshot_interval and k % args.snapshot_interval == 0:
+        stem, extension = os.path.splitext(args.save)
+        torch.save(learners[0].agent.state_dict(), f"{stem}_{k}{extension}")
     # The schedule reads the statistics of the tracking worlds before a log row clears them.
     schedule(k)
     if k % args.log_interval == 0:

@@ -26,6 +26,16 @@ if [[ ${REPLICATION:-0} == 2 ]]; then
     sets=lines:5000-5023,towers:5100-5123
     courses=$(seq -s, 5000 5023),$(seq -s, 5100 5123)
 fi
+# Untouched confirmation courses and a separate development split for the one-stage student.
+if [[ ${REPLICATION:-0} == 3 ]]; then
+    version=unified_test seed=207 worlds=3136 split=--unified
+    sets=lines:8000-8023,towers:8100-8123
+    courses=$(seq -s, 8000 8023),$(seq -s, 8100 8123)
+elif [[ ${REPLICATION:-0} == dev ]]; then
+    version=unified seed=206 worlds=576 split=--dev
+    courses=$(seq -s, 6400 6403),$(seq -s, 6500 6503)
+    if [[ $2 == prepare ]]; then exec bash "$scripts/unified_parkour.sh" "$1" prepare; fi
+fi
 export PARKOUR_MOTIONS="$1/$version/motions" PARKOUR_TILE=24 PARKOUR_SIM_DT=0.0083333333 PARKOUR_DECIMATION=4
 if [[ $2 == prepare ]]; then
     uv run --no-sync python "$scripts/make_long_courses.py" "$1/v20/motions" "$PARKOUR_MOTIONS" 24 \
