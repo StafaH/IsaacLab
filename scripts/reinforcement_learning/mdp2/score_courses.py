@@ -60,6 +60,7 @@ if __name__ == "__main__":
     split.add_argument("--confirmation", action="store_true", help="Use the second set of 48 layouts")
     split.add_argument("--unified", action="store_true", help="Use the new one-stage confirmation split")
     split.add_argument("--dev", action="store_true", help="Use the one-stage development split")
+    split.add_argument("--mixed", action="store_true", help="Use continuous crossings followed by a tower")
     options = parser.parse_args()
     start, count = (560, 8) if options.audit else (460, 4)
     tower_start = start + 10
@@ -71,7 +72,10 @@ if __name__ == "__main__":
         start, tower_start, count = 8000, 8100, 24
     if options.dev:
         start, tower_start, count = 6400, 6500, 4
-    for family, number in (("Lines", start), ("Towers", tower_start)):
+    families = (("Lines", start), ("Towers", tower_start))
+    if options.mixed:
+        families, count = (("Mixed", 8200),), 24
+    for family, number in families:
         print(family)
         reference = score(options.reports[0], number, count)
         for report in options.reports[1:]:

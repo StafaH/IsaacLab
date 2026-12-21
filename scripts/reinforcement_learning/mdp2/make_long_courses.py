@@ -9,7 +9,8 @@
 
 The sets default to ``lines:60-69,towers:70-79``. A set is ``lines``, ``towers``, ``lines20`` (lines of twenty
 boxes, as the long courses of HIL), ``lines1`` or ``lines2`` (short lines of one or two boxes), ``lines1near``
-(one box 0.4 to 0.6 m ahead), and a range of course numbers. Reserve disjoint numbers for testing.
+(one box 0.4 to 0.6 m ahead), or ``mixed`` (three crossings followed by a four-step tower), and a range
+of course numbers. Reserve disjoint numbers for testing.
 
 Use e.g. ``lines@0.25+800:60-62`` to generate routes 860-862 using the same horizontal paths, turns and
 landing points as 60-62 with a quarter of their relief above the slab. A factor of zero removes the boxes.
@@ -160,6 +161,30 @@ def tower(rng, level, floor, top, half, scale):
     return boxes, poses
 
 
+def mixed(rng, level, floor, top, half, scale):
+    """Join the final landing to the tower approach, with no extra waypoint or reset at the join."""
+    boxes, poses = line(rng, level, floor, top, half, scale, count=3)
+    ascent = tower(rng, level, floor, top, half, scale)
+    if ascent is None:
+        return None
+    platforms, climb = ascent
+    # Keep the tower entirely ahead of the approach so a late turn cannot block the line.
+    if any(platform["centre"][0] < platforms[0]["centre"][0] for platform in platforms):
+        return None
+    landing = poses[-1][:2]
+    heading = yaw_of(poses[-1][3:7])
+
+    def place(xy):
+        return landing + rotate(xy - climb[0][:2], heading)
+
+    for platform in platforms:
+        size = platform["size"]
+        boxes.append(box(place(platform["centre"][:2]), size, size[2], heading))
+    for row in climb[1:]:
+        poses.append(pose(row, place(row[:2]), 0.0, heading + yaw_of(row[3:7])))
+    return boxes, poses
+
+
 def write(folder, number, level, fps, poses, boxes, tile):
     rows = np.repeat(np.array(poses), STRIDE, axis=0)
     slab = {"centre": [0.0, 0.0, 0.5 * SLAB], "size": [tile - 0.4, tile - 0.4, SLAB], "yaw": 0.0}
@@ -220,6 +245,7 @@ for level in LEVELS:
             make = {
                 "lines": line,
                 "towers": tower,
+                "mixed": mixed,
                 "lines20": lambda *a: line(*a, count=20),
                 "lines1": lambda *a: line(*a, count=1),
                 "lines2": lambda *a: line(*a, count=2),
