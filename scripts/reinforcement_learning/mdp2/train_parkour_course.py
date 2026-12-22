@@ -1085,7 +1085,7 @@ causes = {"terms": zeros(2, len(terminations)), "early": zeros(2, len(EARLY)), "
 wild = zeros(2)
 evaluation = {name: zeros(A, TASKS, RUNGS) for name in ("episodes", "success", "waypoints")}
 stage = arrays[mdp2.term_state("quantities.course", "stage")].torch
-advanced = arrays[mdp2.term_state("quantities.course", "advanced")].torch
+waypoint_index = rewards.index("waypoint_reached")
 reached = zeros(N)
 trial = {name: zeros(A, TASKS, RUNGS) for name in ("episodes", "success", "waypoints")}
 success_rate = zeros(TASKS, RUNGS)
@@ -1124,7 +1124,6 @@ if args.recovery_steps:
     if args.recovery_steps < 0 or not args.progress:
         parser.error("--recovery_steps requires a positive delay and --progress")
     pending_credit = zeros(args.recovery_steps, T)
-    waypoint_bonus = default_weights[rewards.index("waypoint_reached")] * env.step_dt
 # A bank of states that course goal worlds reached on arriving at the waypoint before their goal (on top of a box),
 # and the worlds that start their next step from one: the intermediate states of Success Guided Sampling
 # (arXiv 2610.12465) taken from the policy's own arrivals rather than from clip frames.
@@ -1217,6 +1216,9 @@ def rollout(obs):
                 actions[evals[a]] = evaluation_actions(ppo, eval_input, evals[a])
         deadline.copy_(episode[:, 7])
         obs, reward, terminated, truncated, _ = env.step(command())
+        # Observation refresh can recompute the course and clear its one-step "advanced" state.
+        # The transition retains the exact waypoint bonus that the environment paid for this action.
+        waypoint = env.transition.reward_terms.torch[:T, waypoint_index]
         # A world whose simulation diverged ends: keep what it held out of the learners.
         obs = {name: torch.nan_to_num(value, posinf=0.0, neginf=0.0) for name, value in obs.items()}
         reward = torch.nan_to_num(reward, posinf=0.0, neginf=0.0)
@@ -1264,7 +1266,7 @@ def rollout(obs):
                 deficit = (goal[:, None, 2] - 0.69 - feet[..., 2]).clamp_min(0)
                 score = torch.exp(-((horizontal / 0.65).square() + 6.0 * deficit))
                 score = torch.where(ascent[:, None], score.nan_to_num(), 0.0)
-                best_clearance.masked_fill_((reset | (advanced[:T] > 0))[:, None], 0.0)
+                best_clearance.masked_fill_((reset | (waypoint > 0))[:, None], 0.0)
                 shaping += args.foot_clearance * (score - best_clearance).clamp_min(0).sum(1)
                 best_clearance.copy_(torch.maximum(best_clearance, score))
                 if args.landing:
@@ -1280,18 +1282,20 @@ def rollout(obs):
                     distance_cost = (horizontal - 0.7).clamp_min(0.0).square()
                     landing = balance[:, None] * torch.exp(-4.0 * height.abs() - 3.0 * distance_cost)
                     landing = torch.where(descent[:, None], landing.nan_to_num(), 0.0)
-                    best_landing.masked_fill_((reset | (advanced[:T] > 0))[:, None], 0.0)
+                    best_landing.masked_fill_((reset | (waypoint > 0))[:, None], 0.0)
                     shaping += args.landing * (landing - best_landing).clamp_min(0).sum(1)
                     best_landing.copy_(torch.maximum(best_landing, landing))
             if args.recovery_steps:
                 # A dive can cross a waypoint just before a fall. Defer its credit until the robot recovers.
                 # Keep negative progress immediate and clear all unpaid rewards across episode boundaries.
                 course = (gap > 0) & (meta["kind"][:T] == 0) & ~reset
-                credit = torch.where(course, shaping.clamp_min(0) + waypoint_bonus * advanced[:T], 0.0)
+                progress_credit = torch.where(course, shaping.clamp_min(0), 0.0)
+                credit = torch.where(course, progress_credit + waypoint, 0.0)
                 pose = robot.data.root_link_pose_w.torch[:T]
                 up = 1.0 - 2.0 * pose[:, 3:5].square().sum(-1)
                 pending_credit.masked_fill_(reset[None], 0.0)
-                shaping = shaping - credit + pending_credit[0] * (up > 0.8)
+                # Remove the paid bonus even on a terminal step, when no credit can be carried forward.
+                shaping = shaping - progress_credit - waypoint + pending_credit[0] * (up > 0.8)
                 pending_credit.copy_(pending_credit.roll(-1, dims=0))
                 pending_credit[-1].copy_(credit)
             if args.hold:
@@ -1325,7 +1329,7 @@ def rollout(obs):
             # Record: course goal worlds that have just reached the waypoint before their goal (counted from their own
             # start), on top of the box before the way down.
             last = episode[:T, 0] + episode[:T, 11] * stage[:T] == episode[:T, 2] - episode[:T, 11]
-            arrived = (episode[:T, 11] > 0) & last & (advanced[:T] > 0) & (meta["kind"][:T] == 0)
+            arrived = last & (waypoint > 0) & ~(terminated | truncated)[:T]
             if arrived.any():
                 worlds = arrived.nonzero().flatten()[:256]
                 slots = (bank_count[0] + torch.arange(len(worlds), device=DEVICE)) % BANK
