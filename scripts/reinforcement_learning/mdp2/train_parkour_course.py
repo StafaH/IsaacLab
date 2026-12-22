@@ -229,7 +229,13 @@ parser.add_argument(
     "--recovery_steps",
     type=int,
     default=0,
-    help="Pay positive course progress and waypoint bonuses only if upright this many steps later",
+    help="Pay the selected course rewards only if upright this many steps later",
+)
+parser.add_argument(
+    "--recovery_credit",
+    choices=["all", "placement", "waypoint"],
+    default="all",
+    help="Defer waypoint bonuses plus all positive shaping, foot placement only, or no shaping, respectively",
 )
 parser.add_argument(
     "--teacher_world_height",
@@ -1289,7 +1295,13 @@ def rollout(obs):
                 # A dive can cross a waypoint just before a fall. Defer its credit until the robot recovers.
                 # Keep negative progress immediate and clear all unpaid rewards across episode boundaries.
                 course = (gap > 0) & (meta["kind"][:T] == 0) & ~reset
-                progress_credit = torch.where(course, shaping.clamp_min(0), 0.0)
+                if args.recovery_credit == "all":
+                    progress_credit = torch.where(course, shaping.clamp_min(0), 0.0)
+                elif args.recovery_credit == "placement":
+                    # Keep signed distance feedback immediate. Only foot clearance and landing remain.
+                    progress_credit = torch.where(course, (shaping - args.progress * gain).clamp_min(0), 0.0)
+                else:
+                    progress_credit = torch.zeros_like(shaping)
                 credit = torch.where(course, progress_credit + waypoint, 0.0)
                 pose = robot.data.root_link_pose_w.torch[:T]
                 up = 1.0 - 2.0 * pose[:, 3:5].square().sum(-1)

@@ -34,8 +34,12 @@ if [[ $method == prepare ]]; then
     exit
 fi
 : "${PARKOUR_ROBOT_USD:?}"
+# Optional recovery ablation. Compare equal prefixes of the 12,000-update schedule with
+# UPDATES=6000 KL_DECAY=1,1.5 bash unified_parkour.sh RUN_ROOT METHOD SEED placement (or waypoint).
 seed=$3
+credit=${4:-all}
 prefix=$out/${method}_s$seed
+if [[ $credit != all ]]; then prefix=$out/${credit}_${method}_s$seed; fi
 case "$method" in
     uniform|transfer|progress) opts=(--allocation "$method") ;;
     deficit) opts=(--allocation deficit --gate --teacher_log "$root/v15/t_mix_lv_cx_frozen.json") ;;
@@ -52,6 +56,7 @@ uv run --no-sync python "$scripts/train_parkour_course.py" \
     --courses "$courses" --holdout_clips "$dev" --full_courses "$full" --share 0.07 \
     --segment 12 --deadline segment --action_rate 0.1 --power 0.3 --starts frontier --transition_weight 3 \
     --failed 0.75 --progress 5 --foot_clearance 12 --upright 3 --hold 6 --landing 4 --recovery_steps 10 \
+    --recovery_credit "$credit" --kl_decay "${KL_DECAY:-0.5,0.75}" \
     --teacher "$root/v15/teacher_t_mix_lv_cx.pt" --teacher_world_height \
     --lr 0.001 --max_lr 0.002 --kl 0.12 --kl_final 0.03 --seed "$seed" --num_envs "${WORLDS:-4096}" \
     --eval_envs "$eval_worlds" --iterations "${UPDATES:-12000}" --interval "${INTERVAL:-100}" \
