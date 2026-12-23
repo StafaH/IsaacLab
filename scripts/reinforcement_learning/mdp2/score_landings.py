@@ -9,6 +9,8 @@
 Pass the two training directories and a probe directory containing fixed/ and varied/.
 For each policy save REPLICATION=drops reports as METHOD_sSEED.d90.json (unmodified),
 .d52.json (DROP_DISTANCE=0.52) and .d11.json (DROP_DISTANCE=0.11).
+Pass --near to include .mixed_near.json reports on the same layouts at 52 cm.
+Pass --confirmation for only the reserved courses, including .mixed_near_test.json with --near.
 """
 
 import argparse
@@ -76,9 +78,9 @@ def report(label, before, after):
         print(f"  {name} {100 * difference.mean():+.1f} (95% interval {lower:+.1f} to {upper:+.1f}) by seed {seeds}")
 
 
-def compare(fixed: Path, varied: Path, probes: Path, seeds: list[int]):
-    original, base = collect(fixed, METHODS, seeds, False)
-    changed, new = collect(varied, METHODS, seeds, False)
+def compare(fixed: Path, varied: Path, probes: Path, seeds: list[int], *, confirmation: bool, near: bool):
+    original, base = collect(fixed, METHODS, seeds, confirmation, near=near)
+    changed, new = collect(varied, METHODS, seeds, confirmation, near=near)
     for settings, enabled in ((original, False), (changed, True)):
         config, _ = settings["training"]
         if config.pop("vary_landings", False) != enabled or config.pop("finish_clock", False):
@@ -87,17 +89,24 @@ def compare(fixed: Path, varied: Path, probes: Path, seeds: list[int]):
             raise ValueError("Expected segment training on solid terrain")
     if original != changed:
         raise ValueError("Unmatched training or evaluation conditions")
-    settings = {}
-    a = read_probes(probes / "fixed", fixed, seeds, settings)
-    b = read_probes(probes / "varied", varied, seeds, settings)
     print(f"Seeds {seeds}. Differences in percentage points with crossed seed and layout resampling.")
-    for d, cm in ((1, 52), (0, 90), (2, 11)):
-        for h, height in ((1, 58), (0, 45)):
-            for j, start in ((2, "top"), (1, "floor")):
-                label = f"{height} cm drop with target {cm} cm beyond the edge, {start} start"
-                report(label, a[:, :, d, h, :, j], b[:, :, d, h, :, j])
+    if not confirmation:
+        settings = {}
+        a = read_probes(probes / "fixed", fixed, seeds, settings)
+        b = read_probes(probes / "varied", varied, seeds, settings)
+        for d, cm in ((1, 52), (0, 90), (2, 11)):
+            for h, height in ((1, 58), (0, 45)):
+                for j, start in ((2, "top"), (1, "floor")):
+                    label = f"{height} cm drop with target {cm} cm beyond the edge, {start} start"
+                    report(label, a[:, :, d, h, :, j], b[:, :, d, h, :, j])
     for name in base:
-        report(f"Standard {name}", base[name][..., 0], new[name][..., 0])
+        report(name, base[name][..., 0], new[name][..., 0])
+    if near:
+        report(
+            "Change from 90 to 52 cm on identical combined courses",
+            base["combined_near"][..., 0] - base["combined"][..., 0],
+            new["combined_near"][..., 0] - new["combined"][..., 0],
+        )
 
 
 if __name__ == "__main__":
@@ -106,5 +115,7 @@ if __name__ == "__main__":
     parser.add_argument("varied", type=Path)
     parser.add_argument("probes", type=Path)
     parser.add_argument("--seeds", nargs="+", type=int, required=True)
+    parser.add_argument("--near", action="store_true")
+    parser.add_argument("--confirmation", action="store_true")
     args = parser.parse_args()
-    compare(args.fixed, args.varied, args.probes, args.seeds)
+    compare(args.fixed, args.varied, args.probes, args.seeds, confirmation=args.confirmation, near=args.near)

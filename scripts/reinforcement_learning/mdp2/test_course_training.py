@@ -665,6 +665,21 @@ def test_tower_leaves_room_for_perturbed_start(courses):
         assert gap.max() > 0.5
 
 
+def test_nearer_landings_preserve_mixed_obstacles_starts_and_tower_goals(courses):
+    out = courses("mixed:8200-8200,mixed_near@0.52+100:8200-8200")
+    original, near = [out / f"climb_{n}_z0.8" for n in (8200, 8300)]
+    layout = json.loads(Path(f"{original}.json").read_text())
+    assert layout == json.loads(Path(f"{near}.json").read_text())
+    a, b = [np.loadtxt(f"{p}.csv", delimiter=",").reshape(-1, 5, 7) for p in (original, near)]
+    for i, box in enumerate(layout["boxes"][1:4], start=1):
+        forward = np.array([np.cos(box["yaw"]), np.sin(box["yaw"])])
+        edge = box["centre"][:2] + 0.5 * box["size"][0] * forward
+        for poses, distance in ((a, 0.9), (b, 0.52)):
+            np.testing.assert_allclose((poses[2 * i, :, :2] - edge) @ forward, distance, atol=1e-6)
+        a[2 * i, :, :2] -= 0.38 * forward
+    np.testing.assert_allclose(a, b, atol=1e-6, rtol=0)
+
+
 def test_matched_drop_changes_only_the_box_height_and_top_pose(courses):
     out = courses("drop@0.45+100:8400-8400,drop@0.58+200:8400-8400")
     starts = []

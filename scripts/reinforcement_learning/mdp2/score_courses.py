@@ -140,7 +140,7 @@ def score(path: Path, first: int, size: int):
         f" layouts with a finish {(hits.sum(axis=1) > 0).sum()}/{size},"
         f" counts by layout {hits.sum(axis=1).tolist()}{stable}"
     )
-    if first in (8200, 8700) and "ends" in data:
+    if first in (8200, 8300, 8700, 8800) and "ends" in data:
         describe_mixed(data, [data["tasks"].index(t) for t in tasks], hits.sum(1), 2 * expected)
     return data["tasks"], data["seen"], args, rates
 
@@ -317,6 +317,8 @@ if __name__ == "__main__":
     split.add_argument("--dev", action="store_true", help="Use the one-stage development split")
     split.add_argument("--mixed", action="store_true", help="Use continuous crossings followed by a tower")
     split.add_argument("--mixed_test", action="store_true", help="Reserved combined courses for confirmation")
+    split.add_argument("--mixed_near", action="store_true", help="Combined courses with 52 cm landing commands")
+    split.add_argument("--mixed_near_test", action="store_true", help="Reserved combined courses with 52 cm landings")
     split.add_argument("--drops", action="store_true", help="Matched single-box heights and starts")
     split.add_argument(
         "--arrival_pair", action="store_true", help="Matched descent clock with and without action memory"
@@ -348,6 +350,8 @@ if __name__ == "__main__":
         families, count = (("Mixed", 8200),), 24
     if options.mixed_test:
         families, count = (("Mixed", 8700),), 24
+    if options.mixed_near or options.mixed_near_test:
+        families, count = (("Mixed with nearer targets", 8800 if options.mixed_near_test else 8300),), 24
     for family, number in families:
         print(family)
         reference = score(options.reports[0], number, count)

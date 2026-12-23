@@ -17,7 +17,9 @@ landing points as 60-62 with a quarter of their relief above the slab. A factor 
 Keep all variants of a given seed in the same split.
 A maximum step caps each individual rise on unscaled layouts for matched height diagnostics.
 For one-box diagnostics, use e.g. ``drop@0.45+100:8400-8423,drop@0.58+200:8400-8423``.
-For this family alone the number after @ is the fixed step height above the slab in metres.
+For drop the number after @ is the fixed step height above the slab in metres. For
+``mixed_near@0.52+100:8200-8223``, it is the distance beyond each of the three box edges in
+metres. Change the intermediate landing commands after placing the tower and centring the course.
 
 Links every file of the first folder into the second, then adds, at the levels 0.6 to 1.2:
 
@@ -218,6 +220,8 @@ for part in (sys.argv[4] if len(sys.argv) > 4 else "lines:60-69,towers:70-79").s
             raise ValueError("Expected a height factor in [0, 1] and a positive course number offset")
     if kind == "drop" and (not variant or not scale or max_step is not None):
         raise ValueError("A drop requires a positive fixed step and no height cap")
+    if kind == "mixed_near" and (not variant or not 0 < scale < 0.9 or max_step is not None):
+        raise ValueError("Expected a landing distance between zero and 90 cm and no height cap")
     sets.append((kind, range(low + offset, high + offset + 1), scale, offset))
 numbers_used = set()
 for _, numbers, _, _ in sets:
@@ -252,6 +256,7 @@ for level in LEVELS:
                 "lines": line,
                 "towers": tower,
                 "mixed": mixed,
+                "mixed_near": mixed,
                 "lines20": lambda *a: line(*a, count=20),
                 "lines1": lambda *a: line(*a, count=1),
                 "drop": lambda *a: line(*a, count=1, fixed_step=a[-1]),
@@ -259,11 +264,19 @@ for level in LEVELS:
                 "lines1near": lambda *a: line(*a, count=1, near=(0.4, 0.6)),
             }[kind]
             for _ in range(100000):
-                course = make(rng, level, floor, top, 0.5 * tile, scale)
+                course = make(rng, level, floor, top, 0.5 * tile, 1.0 if kind == "mixed_near" else scale)
                 if course is not None and fits(course := centred(course), 0.5 * tile):
                     break
             else:
                 raise RuntimeError(f"climb_{number} z{level}: no {kind} course fits the tile")
             boxes, poses = course
+            if kind == "mixed_near":
+                # Moving these waypoints before fitting could move the tower or change the sample.
+                for i, obstacle in enumerate(boxes[:3], start=1):
+                    forward = rotate([1.0, 0.0], obstacle["yaw"])
+                    edge = obstacle["centre"][:2] + 0.5 * obstacle["size"][0] * forward
+                    if not np.allclose(poses[2 * i][:2], edge + 0.9 * forward, atol=1e-6, rtol=0):
+                        raise ValueError("Expected the original 90 cm landing commands")
+                    poses[2 * i][:2] = edge + scale * forward
             write(folder, number, level, clip["fps"], poses, boxes if scale else [], tile)
 print(folder, ", ".join(f"{kind} climb_{n[0]}-{n[-1]}" for kind, n, _, _ in sets), "levels", LEVELS)

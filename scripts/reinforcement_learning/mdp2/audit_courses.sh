@@ -32,15 +32,25 @@ if [[ ${REPLICATION:-0} == 3 ]]; then
     version=unified_test seed=207 worlds=3136 split=--unified
     sets=lines:8000-8023,towers:8100-8123
     courses=$(seq -s, 8000 8023),$(seq -s, 8100 8123)
-elif [[ ${REPLICATION:-0} == mixed ]]; then
+elif [[ ${REPLICATION:-0} == mixed || ${REPLICATION:-0} == mixed_near ]]; then
     # Six line legs plus four climbs and up to three turns need 4,680 control steps at 30 Hz.
     version=unified_mixed seed=208 worlds=1600 split=--mixed iterations=480
     sets=mixed:8200-8223
     courses=$(seq -s, 8200 8223)
-elif [[ ${REPLICATION:-0} == mixed_test ]]; then
+    if [[ $REPLICATION == mixed_near ]]; then
+        version=mixed_near split=--mixed_near
+        sets=mixed_near@0.52+100:8200-8223
+        courses=$(seq -s, 8300 8323)
+    fi
+elif [[ ${REPLICATION:-0} == mixed_test || ${REPLICATION:-0} == mixed_near_test ]]; then
     version=mixed_test seed=211 worlds=1600 split=--mixed_test iterations=480
     sets=mixed:8700-8723
     courses=$(seq -s, 8700 8723)
+    if [[ $REPLICATION == mixed_near_test ]]; then
+        version=mixed_near_test split=--mixed_near_test
+        sets=mixed_near@0.52+100:8700-8723
+        courses=$(seq -s, 8800 8823)
+    fi
 elif [[ ${REPLICATION:-0} == drops ]]; then
     # The same approach, box footprint and landing at two heights. Start on the floor or on top.
     version=paired_drops seed=209 worlds=3136 split=--drops iterations=80 ladder=0,1

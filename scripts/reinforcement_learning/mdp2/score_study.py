@@ -213,7 +213,7 @@ def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range, 
     return np.asarray(rows), {k: v for k, v in config.items() if k not in ("load", "out", "course_trace")}
 
 
-def collect(folder: Path, methods: list[str], seeds: list[int], confirmation: bool, *, finish_clock=None):
+def collect(folder: Path, methods: list[str], seeds: list[int], confirmation: bool, *, finish_clock=None, near=False):
     """Keep training conditions, evaluation settings and task splits matched within a study."""
     if len(set(seeds)) != len(seeds) or len(seeds) < 2 or len(set(methods)) != len(methods) or len(methods) < 2:
         raise ValueError("Provide at least two distinct seeds and two distinct methods without repetitions")
@@ -222,6 +222,12 @@ def collect(folder: Path, methods: list[str], seeds: list[int], confirmation: bo
         "horizontal": ("test" if confirmation else "dev", 8000 if confirmation else 6400, 24 if confirmation else 4),
         "tower": ("test" if confirmation else "dev", 8100 if confirmation else 6500, 24 if confirmation else 4),
     }
+    if near:
+        families["combined_near"] = (
+            "mixed_near_test" if confirmation else "mixed_near",
+            8800 if confirmation else 8300,
+            24,
+        )
     conditions = {}
     rates = {key: [] for key in families}
     for method in methods:
@@ -244,6 +250,12 @@ def collect(folder: Path, methods: list[str], seeds: list[int], confirmation: bo
                     raise ValueError(f"Training and evaluation terrain colliders differ for {name}")
                 if conditions.setdefault(family, audit) != audit:
                     raise ValueError(f"Evaluation settings differ for {family} in {name}")
+                if family == "combined_near":
+                    expected = conditions["combined"].copy()
+                    for key in ("courses", "holdout_clips"):
+                        expected[key] = ",".join(str(int(n) + 100) for n in expected[key].split(","))
+                    if audit != expected:
+                        raise ValueError(f"Closer landings require matched combined evaluations for {name}")
                 rates[family].append(values)
     return conditions, {
         family: np.stack(rows).reshape(len(methods), len(seeds), *rows[0].shape) for family, rows in rates.items()
