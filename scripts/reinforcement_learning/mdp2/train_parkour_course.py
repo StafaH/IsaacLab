@@ -1222,7 +1222,7 @@ if args.drop_audit:
     drop_sensor = env.scene["contact_forces"]
     foot_names = [f"{side}_ankle_roll_link" for side in ("left", "right")]
     foot_links = [body_names.index(name) for name in foot_names]
-    foot_sensors = [drop_sensor.body_names.index(name) for name in foot_names]
+    foot_sensors = [drop_sensor.sensor_names.index(name) for name in foot_names]
 
 
 def command(done=None):
@@ -1884,7 +1884,7 @@ if args.course_trace:
         terms=trace_flags.cpu().numpy(),
         term_names=np.array(terminations),
         joint_names=np.array([robot.joint_names[joint] for joint in moved]),
-        contact_names=np.array(trace_sensor.body_names),
+        contact_names=np.array(trace_sensor.sensor_names),
         task_names=np.array(names),
         eval_task=eval_task[:replicas].cpu().numpy(),
         rung=rung[:replicas].cpu().numpy(),
@@ -1980,7 +1980,7 @@ if args.trace:
         clip_root_pose=root_pose.cpu().numpy(),
         moved=np.array(moved),
         body_names=np.array(robot.body_names),
-        contact_names=np.array(contact_sensor.body_names),
+        contact_names=np.array(contact_sensor.sensor_names),
         joint_names=np.array([robot.joint_names[joint] for joint in moved]),
         joint_pos_limits=data.joint_pos_limits.torch[0, moved].cpu().numpy(),
         joint_vel_limits=data.joint_vel_limits.torch[0, moved].cpu().numpy(),
