@@ -17,9 +17,25 @@ import torch
 from course_outcomes import DropHistory, FinishHistory, completed_goal
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
+from score_courses import mixed_losses
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_combined_course_losses_count_only_attempts_reaching_each_leg():
+    # The first layout loses everyone on the approach. The second has one descent timeout,
+    # two tower failures on different legs, and one finish.
+    ends = np.zeros((2, 14, 3), dtype=int)
+    ends[0, 0, 2] = 4
+    ends[1, 1, 1] = ends[1, 6, 2] = ends[1, 11, 2] = ends[1, 12, 0] = 1
+    hits = np.array([0, 1])
+    losses, exposed = mixed_losses(ends, hits, 4)
+    np.testing.assert_array_equal(losses.sum(0), [4, 1, 0, 0, 0, 0, 2])
+    np.testing.assert_array_equal(exposed.sum(0), [8, 4, 3, 3, 3, 3, 3])
+    ends[1, 12, 0], ends[1, 5, 0] = 0, 1
+    with pytest.raises(ValueError, match="Inconsistent"):
+        mixed_losses(ends, hits, 4)
 
 
 def test_completion_requires_the_goal_and_an_uncontested_deadline():

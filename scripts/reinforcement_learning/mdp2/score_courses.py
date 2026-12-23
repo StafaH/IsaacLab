@@ -20,6 +20,39 @@ import numpy as np
 from score_approach import paired_delta
 
 
+def mixed_losses(ends: np.ndarray, hits: np.ndarray, starts: int):
+    """Count first failures and exposures on three crossings followed by a variable-length tower.
+
+    Each unsuccessful attempt contributes to exactly one loss. The risk set for each leg
+    excludes all prior losses. Pool tower climbs and turns so every layout has the same bins.
+    """
+    if ends.ndim != 3 or ends.shape[1] < 7 or ends.shape[2] != 3 or (ends < 0).any():
+        raise ValueError("Expected nonnegative completion, timeout and early-exit counts per segment")
+    if (ends.sum((1, 2)) != starts).any() or (ends[:, :6, 0] > 0).any() or (ends[:, :, 0].sum(1) != hits).any():
+        raise ValueError("Inconsistent combined course outcomes")
+    lost = ends[:, :, 1:].sum(2)
+    losses = np.column_stack((lost[:, :6], lost[:, 6:].sum(1)))
+    exposed = starts - np.cumsum(losses, axis=1) + losses
+    return losses, exposed
+
+
+def describe_mixed(data, indices, hits, starts):
+    """Distinguish errors reaching a box from errors on the way down and on the tower."""
+    ends = np.asarray(data["ends"], dtype=int)[indices]
+    losses, exposed = mixed_losses(ends, hits, starts)
+    labels = ["up 1", "down 1", "up 2", "down 2", "up 3", "down 3", "tower"]
+    print("  losses / attempts entering each leg")
+    print("   ", ", ".join(f"{k} {n}/{s}" for k, n, s in zip(labels, losses.sum(0), exposed.sum(0))))
+    if "failure_terms" in data:
+        flags = np.asarray(data["failure_terms"], dtype=int)[indices].sum((0, 1))
+        for label, group in (("ascents", slice(0, 6, 2)), ("descents", slice(1, 6, 2)), ("tower", slice(6, None))):
+            counts = flags[group].sum(0)
+            if (counts < 0).any() or (counts > losses[:, group].sum()).any():
+                raise ValueError(f"Invalid failure counts for {label}")
+            terms = " ".join(f"{key}={n}" for key, n in zip(data["terms"], counts, strict=True) if n)
+            print(f"  {label}, failure flags (can overlap) {terms or 'none'}")
+
+
 def score(path: Path, first: int, size: int):
     """Read one balanced report with a single terminal log interval."""
     data = json.loads(path.read_text())
@@ -54,6 +87,8 @@ def score(path: Path, first: int, size: int):
         f" layouts with a finish {(hits.sum(axis=1) > 0).sum()}/{size},"
         f" counts by layout {hits.sum(axis=1).tolist()}{stable}"
     )
+    if first in (8200, 8700) and "ends" in data:
+        describe_mixed(data, [data["tasks"].index(t) for t in tasks], hits.sum(1), 2 * expected)
     return data["tasks"], data["seen"], args, rates
 
 
