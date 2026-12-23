@@ -32,10 +32,20 @@ from parkour_clips import Descent
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
 from score_practice import curriculum, descent_starts
 from score_soles import penetration
-from score_study import check_method, verify_matching
+from score_study import check_method, hold_rates, verify_matching
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_lost_holds_include_all_starts_in_the_denominator_and_respect_paired_outcomes():
+    row = {"eval/settled": [[32, 0, 0, 0, 16]], "eval/lost_finish": [[8, 0, 0, 0, 8]]}
+    hits, stable = np.array([24, 10]), np.array([22, 8])
+    assert hold_rates(row, 0, hits, stable) == [0.75, 0.25]
+    # The same aggregate losses cannot be shifted to the displaced starts.
+    row["eval/lost_finish"] = [[7, 0, 0, 0, 9]]
+    with pytest.raises(ValueError, match="Inconsistent hold outcomes"):
+        hold_rates(row, 0, hits, stable)
 
 
 def test_finish_clock_uses_saved_time_only_on_the_final_renewal_of_full_courses():

@@ -7,6 +7,7 @@
 
 Pass the training directory, --seeds 201 202 203 and --methods progress transfer uniform deficit.
 Use --confirmation for .test.json and .mixed_test.json reports from the reserved layouts.
+Use --finish_folder to pair a second set of runs trained through the course deadline.
 Differences are relative to the first method. Repeated starts stay together within each layout.
 """
 
@@ -138,7 +139,17 @@ def verify_matching(run: dict, held: np.ndarray):
             expected = (1 - fraction + walking[eligible]) / len(candidates)
 
 
-def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range):
+def hold_rates(row, i, hits, stable):
+    """Unconditional rates of holding for a second at any point and subsequently failing."""
+    settled = np.asarray(row["eval/settled"][i])[[0, 4]]
+    lost = np.asarray(row["eval/lost_finish"][i])[[0, 4]]
+    retained = settled - lost
+    if not ((lost >= 0) & (lost <= 32 - hits) & (stable <= retained) & (retained <= hits)).all():
+        raise ValueError(f"Inconsistent hold outcomes for task {i}")
+    return [settled.sum() / 64, lost.sum() / 64]
+
+
+def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range, *, with_holds=False):
     """Average nominal and displaced starts equally after checking first-episode and safety settings."""
     report = json.loads(path.read_text())
     config = report["args"]
@@ -161,18 +172,20 @@ def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range):
         if (stable < 0).any() or (stable > hits).any() or ends[:, 0].sum() != hits.sum() or ends.sum() != 64:
             raise ValueError(f"Invalid outcome totals for {task} in {path}")
         rows.append([hits.sum() / 64, stable.sum() / 64, hits[0] / 32, hits[1] / 32])
+        if with_holds:
+            rows[-1].extend(hold_rates(row, i, hits, stable))
     # The standard evaluation never intervenes on the initial state, controller or reward.
     if config.pop("drop_probe", None) is not None:
         raise ValueError(f"Unexpected drop probe during evaluation in {path}")
     if config.pop("contact_regions", False):
         raise ValueError(f"Use standard evaluations for the main comparison in {path}")
-    if any(config.pop(key, False) for key in ("quiet_finish", "vary_walk_distance", "fixed_walk")):
+    if any(config.pop(key, False) for key in ("quiet_finish", "vary_walk_distance", "fixed_walk", "finish_clock")):
         raise ValueError(f"Unexpected training condition during evaluation in {path}")
     return np.asarray(rows), {k: v for k, v in config.items() if k not in ("load", "out", "course_trace")}
 
 
-def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bool):
-    """Report per-seed rates and paired differences with descriptive intervals."""
+def collect(folder: Path, methods: list[str], seeds: list[int], confirmation: bool, *, finish_clock=None):
+    """Keep training conditions, evaluation settings and task splits matched within a study."""
     if len(set(seeds)) != len(seeds) or len(seeds) < 2 or len(set(methods)) != len(methods) or len(methods) < 2:
         raise ValueError("Provide at least two distinct seeds and two distinct methods without repetitions")
     families = {
@@ -186,20 +199,33 @@ def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bo
         for seed in seeds:
             name = f"{method}_s{seed}"
             settings, trained = training_settings(folder / f"{name}.json", seed)
+            if finish_clock is not None and settings.pop("finish_clock", False) != finish_clock:
+                raise ValueError(f"Unexpected finish clock for {name} in {folder}")
             if conditions.setdefault("training", (settings, trained)) != (settings, trained):
                 raise ValueError(f"Training settings differ for {name}")
             for family, (suffix, first, count) in families.items():
                 values, audit = read_family(
-                    folder / f"{name}.{suffix}.json", f"{name}.pt", trained, range(first, first + count)
+                    folder / f"{name}.{suffix}.json",
+                    f"{name}.pt",
+                    trained,
+                    range(first, first + count),
+                    with_holds=finish_clock is not None,
                 )
                 if settings.get("solid_boxes", False) != audit.get("solid_boxes", False):
                     raise ValueError(f"Training and evaluation terrain colliders differ for {name}")
                 if conditions.setdefault(family, audit) != audit:
                     raise ValueError(f"Evaluation settings differ for {family} in {name}")
                 rates[family].append(values)
+    return conditions, {
+        family: np.stack(rows).reshape(len(methods), len(seeds), *rows[0].shape) for family, rows in rates.items()
+    }
+
+
+def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bool):
+    """Report per-seed rates and paired differences with descriptive intervals."""
+    _, rates = collect(folder, methods, seeds, confirmation)
     print(f"Seeds {seeds}. Paired changes vs {methods[0]} in percentage points. Intervals resample seeds and layouts.")
-    for family, collected in rates.items():
-        values = np.stack(collected).reshape(len(methods), len(seeds), -1, 4)
+    for family, values in rates.items():
         print(f"{family} ({values.shape[2]} layouts)")
         for name, scores in zip(methods, values, strict=True):
             total, held, nominal, displaced = scores.mean((0, 1))
@@ -212,11 +238,34 @@ def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bo
                 print(f"    mean change {delta.mean():+.1f} (95% interval {lower:+.1f} to {upper:+.1f})")
 
 
+def compare_clocks(folder, finish_folder, methods, seeds, confirmation):
+    """Pair on method, seed, layout and start distribution before resampling."""
+    settings, original = collect(folder, methods, seeds, confirmation, finish_clock=False)
+    other, extended = collect(finish_folder, methods, seeds, confirmation, finish_clock=True)
+    if settings != other:
+        raise ValueError("Clock comparison has unmatched training tasks, settings or evaluations")
+    print(f"Seeds {seeds}. Changes from segment timing to the remaining course budget in percentage points.")
+    for family, before in original.items():
+        after = extended[family]
+        print(f"{family} ({before.shape[2]} layouts)")
+        for i, label in ((0, "completion"), (1, "held at finish"), (4, "ever held"), (5, "lost after hold")):
+            print(f"  {label} per start")
+            delta = 100 * (after[..., i] - before[..., i])
+            for name, paired in zip(["mean", *methods], [delta.mean(axis=0), *delta], strict=True):
+                lower, upper = crossed_interval(paired)
+                by_seed = " ".join(f"{value:+.1f}" for value in paired.mean(axis=1))
+                print(f"    {name} {paired.mean():+.1f} (95% interval {lower:+.1f} to {upper:+.1f}) by seed {by_seed}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--methods", nargs="+", required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--confirmation", action="store_true")
+    parser.add_argument("--finish_folder", type=Path)
     args = parser.parse_args()
-    compare(args.folder, args.methods, args.seeds, args.confirmation)
+    if args.finish_folder is None:
+        compare(args.folder, args.methods, args.seeds, args.confirmation)
+    else:
+        compare_clocks(args.folder, args.finish_folder, args.methods, args.seeds, args.confirmation)
