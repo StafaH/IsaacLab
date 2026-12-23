@@ -42,10 +42,40 @@ from score_courses import contact_regions, finish_speeds, mixed_losses, score_ar
 from score_landings import contrasts
 from score_practice import curriculum, descent_starts
 from score_soles import penetration
-from score_study import check_method, hold_rates, verify_clip_failures, verify_matching
+from score_study import (
+    allocation_effects,
+    check_method,
+    hold_rates,
+    verify_clip_failures,
+    verify_matching,
+    verify_uniform_practice,
+)
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_clip_only_shuffling_preserves_uniform_practice_and_excludes_reserved_tasks():
+    config = dict(allocation="deficit", allocation_role="clips", shuffle_allocation=True, share=0.25)
+    check_method("deficit_clips_shuffled", config)
+    row = {"iteration": 100, "terrain_levels": [0, 1], "task_shares": [[1 / 6] * 6 + [0, 0]]}
+    run = {
+        "args": dict(course_offsets="100,200,0", full_courses="1,2"),
+        "tasks": ["a walk"] + [f"{i} course" for i in range(7)],
+        "history": [row],
+    }
+    held = np.arange(8) == 7
+    verify_uniform_practice(run, held)
+    row["task_shares"][0] = [1 / 6] * 5 + [0, 0, 1 / 6]
+    with pytest.raises(ValueError, match="uniform practice"):
+        verify_uniform_practice(run, held)
+
+
+def test_clip_effect_interaction_preserves_seed_and_layout_pairing():
+    values = dict(uniform=np.zeros((2, 2)), deficit_practice=np.ones((2, 2)) * 0.5)
+    values["deficit_clips"] = np.array([[0.2, 0], [0, 0]])
+    values["deficit"] = np.array([[0.5, 0.5], [0.5, 0.8]])
+    np.testing.assert_allclose(dict(allocation_effects(values))["interaction"], [[-0.2, 0], [0, 0.3]])
 
 
 def test_landing_contrasts_use_paired_differences_before_averaging():

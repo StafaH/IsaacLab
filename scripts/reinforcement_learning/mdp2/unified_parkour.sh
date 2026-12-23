@@ -84,6 +84,8 @@ case "$method" in
         if [[ $method == *forward* ]]; then down=15,24; fi
         if [[ $method == *_even ]]; then opts+=(--uniform_down_starts); fi
         ;;
+    # Restore uniform goal probabilities after shuffling. Only tracking assignments change.
+    deficit_clips_shuffled) opts=(--allocation deficit --allocation_role clips --shuffle_allocation) ;;
     *_clips|*_practice) opts=(--allocation "${method%_*}" --allocation_role "${method##*_}") ;;
     *_shuffled) opts=(--allocation "${method%_*}" --shuffle_allocation) ;;
     *_goal) share=0; opts=(--allocation "${method%_*}") ;;

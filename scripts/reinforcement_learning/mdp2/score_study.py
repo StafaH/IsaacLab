@@ -33,6 +33,7 @@ def check_method(method: str, config: dict):
     if rule not in ("uniform", "progress", "deficit", "transfer", "height") or variant not in (
         "",
         "clips",
+        "clips_shuffled",
         "practice",
         "shuffled",
         "static",
@@ -47,8 +48,8 @@ def check_method(method: str, config: dict):
         raise ValueError(f"Unknown height matching condition {method}")
     expected = {
         "allocation": rule,
-        "allocation_role": variant if variant in ("clips", "practice") else "both",
-        "shuffle_allocation": variant == "shuffled",
+        "allocation_role": {"clips_shuffled": "clips", "clips": "clips", "practice": "practice"}.get(variant, "both"),
+        "shuffle_allocation": variant in ("shuffled", "clips_shuffled"),
         "fixed_walk": variant == "static",
         "share": 0.0 if variant == "goal" else 0.25,
         "quiet_finish": variant == "stop",
@@ -79,6 +80,8 @@ def training_settings(path: Path, seed: int):
         verify_matching(run, held)
     if config["allocation"] == "deficit" and config["share"] and config["allocation_role"] != "practice":
         verify_clip_failures(run, held)
+    if config["allocation_role"] == "clips" or config["allocation"] == "uniform":
+        verify_uniform_practice(run, held)
     previous = 0
     for row in run["history"]:
         counts = np.asarray(row["transitions_by_task"])
@@ -91,6 +94,27 @@ def training_settings(path: Path, seed: int):
     variable = check_method(path.stem.removesuffix(f"_s{seed}"), config) | {"out", "save", "seed"}
     settings = {key: value for key, value in config.items() if key not in variable}
     return settings, {task for task, seen in zip(run["tasks"], run["seen"], strict=True) if seen}
+
+
+def verify_uniform_practice(run: dict, held: np.ndarray):
+    """Check the size and uniformity of the goal distribution as the two terrain families unlock."""
+    config = run["args"]
+    stages = len(config["course_offsets"].split(","))
+    per_family = len(config["full_courses"].split(",")) // 2
+    clips = ~held & np.array([not name.endswith(" course") for name in run["tasks"]])
+    for row in run["history"]:
+        weights = np.asarray(row["task_shares"])[0]
+        # The two families have equal size and permit practice one level ahead.
+        expected = clips.sum() + per_family * sum(min(level + 2, stages) for level in row["terrain_levels"])
+        active = weights > 0
+        if (
+            active.sum() != expected
+            or weights[held].any()
+            or not active[clips].all()
+            or not np.allclose(weights[active], 1 / expected, rtol=0, atol=1e-7)
+            or weights[~active].any()
+        ):
+            raise ValueError(f"Incorrect uniform practice probabilities at update {row['iteration']}")
 
 
 def verify_clip_failures(run: dict, held: np.ndarray):
@@ -262,6 +286,18 @@ def collect(folder: Path, methods: list[str], seeds: list[int], confirmation: bo
     }
 
 
+def allocation_effects(scores: dict[str, np.ndarray]):
+    """Within-seed and within-layout effects of adaptive clip selection with each goal sampler."""
+    uniform = scores["deficit_clips"] - scores["uniform"]
+    adaptive = scores["deficit"] - scores["deficit_practice"]
+    yield "tracking effect under uniform practice", uniform
+    yield "tracking effect under adaptive practice", adaptive
+    yield "interaction", adaptive - uniform
+    if "deficit_clips_shuffled" in scores:
+        gap = scores["deficit_clips"] - scores["deficit_clips_shuffled"]
+        yield "tracking effect vs shuffled under uniform practice", gap
+
+
 def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bool):
     """Report per-seed rates and paired differences with descriptive intervals."""
     _, rates = collect(folder, methods, seeds, confirmation)
@@ -277,6 +313,14 @@ def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bo
                 delta = 100 * (scores[:, :, 0] - values[0, :, :, 0])
                 lower, upper = crossed_interval(delta)
                 print(f"    mean change {delta.mean():+.1f} (95% interval {lower:+.1f} to {upper:+.1f})")
+        if {"deficit_clips", "uniform", "deficit", "deficit_practice"}.issubset(methods):
+            by_method = dict(zip(methods, values[..., 0], strict=True))
+            for label, effect in allocation_effects(by_method):
+                lower, upper = crossed_interval(100 * effect)
+                paired = " ".join(f"{value:+.1f}" for value in 100 * effect.mean(1))
+                print(
+                    f"  {label} {100 * effect.mean():+.1f} (95% interval {lower:+.1f} to {upper:+.1f}) by seed {paired}"
+                )
 
 
 def compare_clocks(folder, finish_folder, methods, seeds, confirmation):
