@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from course_transfer import CourseLadder, CourseTransfer, tournament
+from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
 from torch.nn import functional as F
 
@@ -78,6 +78,18 @@ def test_tournament_excludes_held_out_winner_and_splits_ties():
     scores = torch.tensor([[0.0, 1.0, 1.0, 5.0]])
     eligible = torch.tensor([[True, True, True, False]])
     torch.testing.assert_close(tournament(scores, eligible), torch.tensor([[1.0, 4.0, 4.0, 0.0]]) / 9)
+
+
+def test_shuffled_allocation_keeps_role_budgets_and_exclusions():
+    weights = torch.tensor([[0.0, 0.1, 0.6, 0.3, 0.0], [0.1, 0.0, 0.2, 0.4, 0.3]])
+    eligible = weights > 0
+    rng = torch.Generator().manual_seed(14)
+    state = torch.random.get_rng_state()
+    draws = torch.stack([shuffle_allocation(weights, eligible, rng) for _ in range(8)])
+    torch.testing.assert_close(draws.sort(-1).values, weights.sort(-1).values.expand_as(draws))
+    assert not draws[:, ~eligible].any()
+    assert (draws != weights).any(0).any(1).all()
+    assert torch.equal(torch.random.get_rng_state(), state)
 
 
 @pytest.fixture

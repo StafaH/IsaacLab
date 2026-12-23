@@ -21,6 +21,18 @@ def tournament(scores: torch.Tensor, eligible: torch.Tensor) -> torch.Tensor:
     return (eligible * wins) / eligible.sum(1, keepdim=True).square()
 
 
+def shuffle_allocation(weights: torch.Tensor, eligible: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+    """Break score-to-task correspondence while preserving each role's distribution of probabilities.
+
+    Sorting puts eligible columns first in both permutations. Randomize their destinations
+    independently within each role, using a stream separate from policy exploration.
+    """
+    source = eligible.long().argsort(dim=1, descending=True, stable=True)
+    noise = torch.rand(weights.shape, generator=generator, device=weights.device)
+    destination = noise.masked_fill(~eligible, 2.0).argsort(dim=1)
+    return torch.empty_like(weights).scatter_(1, destination, weights.gather(1, source))
+
+
 def alignment(features: torch.Tensor, ascent: torch.Tensor, family: torch.Tensor) -> torch.Tensor:
     """Cosine of each practice gradient with the balanced course direction for the last affine layer.
 

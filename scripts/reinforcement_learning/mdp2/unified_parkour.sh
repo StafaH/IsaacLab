@@ -35,6 +35,7 @@ share=0.25
 case "$method" in
     uniform|transfer|progress|deficit) opts=(--allocation "$method") ;;
     *_clips|*_practice) opts=(--allocation "${method%_*}" --allocation_role "${method##*_}") ;;
+    *_shuffled) opts=(--allocation "${method%_*}" --shuffle_allocation) ;;
     *_goal) share=0; opts=(--allocation "${method%_*}") ;;
     *) exit 2 ;;
 esac

@@ -28,7 +28,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 import warp as wp
-from course_transfer import CourseLadder, CourseTransfer, tournament
+from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
 from isaaclab_experimental import mdp2
 from ppo import Agent
@@ -98,6 +98,11 @@ parser.add_argument(
     choices=["both", "clips", "practice"],
     default="both",
     help="Adapt task sampling in these training worlds and keep the other role uniform",
+)
+parser.add_argument(
+    "--shuffle_allocation",
+    action="store_true",
+    help="Randomly reassign adaptive probabilities among eligible tasks in each role at every allocation interval",
 )
 parser.add_argument("--full_courses", default="", help="Training course IDs for fixed full runs from waypoint zero")
 parser.add_argument("--course_offsets", default="", help="Route ID offsets from flat to full height, ending in 0")
@@ -307,8 +312,10 @@ if args.course_offsets and (
     parser.error("The terrain curriculum trains a random policy from demonstrations with no pretrained weights or logs")
 if args.allocation == "transfer" and not args.full_courses:
     parser.error("Transfer allocation requires --full_courses")
-if args.allocation_role != "both" and (not args.full_courses or args.allocation == "uniform"):
-    parser.error("A single-role ablation requires full courses and an adaptive sampler")
+if (args.allocation_role != "both" or args.shuffle_allocation) and (
+    not args.full_courses or args.allocation == "uniform"
+):
+    parser.error("Allocation controls require full courses and an adaptive sampler")
 if args.full_courses and (
     args.schedule != "fixed"
     or args.late_clips
@@ -651,6 +658,8 @@ full_count = 0
 terrain_ladder = None
 transfer = None
 allocation_score = torch.zeros_like(task_shares)
+if args.shuffle_allocation:
+    shuffle_rng = torch.Generator(device=DEVICE).manual_seed(args.seed + 1_000_000)
 if args.full_courses:
     # Keep all methods on identical budgets. Whole-course worlds use the same goal
     # objective as practice worlds, but always start on the ground at waypoint zero.
@@ -697,7 +706,7 @@ if args.replay_allocation:
         # Replay task selection only. All methods still adapt their own waypoint starts.
         if config["schedule"] != "fixed" or config["allocation"] not in ("transfer", "deficit", "progress"):
             parser.error("Full-course replay requires a donor with adaptive task probabilities and fixed roles")
-        if config.get("allocation_role", "both") != "both":
+        if config.get("allocation_role", "both") != "both" or config.get("shuffle_allocation"):
             parser.error("Replay requires a donor that adapted both roles")
         keys.extend(["full_courses", "share", "transition_weight", "recovery_credit", "load", "teacher"])
     elif args.starts != "uniform" or config["schedule"] != "deficit" or config["allocation"] != "deficit":
@@ -1575,6 +1584,8 @@ def schedule(k):
                 "base": base,
             }
         )
+    if args.shuffle_allocation:
+        task_shares.copy_(shuffle_allocation(task_shares, kind_seen, shuffle_rng))
     if args.allocation_role != "both":
         fixed = 0 if args.allocation_role == "clips" else 1
         task_shares[fixed].copy_(kind_seen[fixed].float() / kind_seen[fixed].sum())
