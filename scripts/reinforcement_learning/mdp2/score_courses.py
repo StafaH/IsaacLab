@@ -162,6 +162,7 @@ def score_descent_study(paths: list[Path]):
         cells[cell] = results
         config.pop("out")
         audit.pop("out")
+        audit.pop("course_trace", None)
         if settings is not None and settings != (config, audit):
             raise ValueError(f"Unmatched training or evaluation settings in {path}")
         settings = config, audit

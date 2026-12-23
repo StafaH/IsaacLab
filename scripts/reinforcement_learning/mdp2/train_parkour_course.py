@@ -310,11 +310,16 @@ parser.add_argument(
     "--trace", default=None, help="Path of an NPZ of the joints of the evaluation worlds under the final policy"
 )
 parser.add_argument(
+    "--course_trace", help="Record the first replica of each start during a frozen first-episode course evaluation"
+)
+parser.add_argument(
     "--lead_in", type=float, default=0.0, help="Signed approach offset along the reverse goal heading [m]"
 )
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
+if args.course_trace and not (args.frozen and args.first_episode):
+    parser.error("Course traces require a frozen first-episode evaluation")
 if args.drop_audit and not (args.frozen and args.first_episode and args.ladder == "0,1"):
     parser.error("A drop audit requires frozen first episodes from the floor and the box")
 if args.uniform_down_starts and (args.starts not in ("loss", "frontier") or "down" not in args.goals.split(",")):
@@ -1183,6 +1188,18 @@ if args.frozen:
     evaluation["stable"] = zeros(A, TASKS, RUNGS)
     final_target = root_pose[tasks[eval_task, 2], :3] + tile_origin[tasks[eval_task, 0]]
     finish_history = FinishHistory(final_target, steps(1.0), **cfg.task.quantities["at_goal"].params)
+if args.course_trace:
+    # Pick the first replica before any outcomes are known. Keep only the poses and contacts from
+    # the very same episodes used for the score, including the initial pose and excluding any reset.
+    replicas = TASKS * len(ladder)
+    recorded = slice(T, T + replicas)
+    trace_origin = tile_origin[tasks[eval_task[:replicas], 0]]
+    trace_sensor = env.scene["contact_forces"]
+    trace_length = torch.zeros(replicas, dtype=torch.long, device=DEVICE)
+    trace_success = torch.zeros(replicas, dtype=torch.bool, device=DEVICE)
+    trace_stable = torch.zeros_like(trace_success)
+    trace_flags = torch.zeros(replicas, len(terminations), dtype=torch.bool, device=DEVICE)
+    trace_frames = []
 if args.drop_audit:
     # Geometry in tile coordinates. The forward axis of each drop box points toward its landing.
     geometry = zeros(TASKS, 5)
@@ -1292,6 +1309,24 @@ def evaluation_input(policy_obs):
     return result
 
 
+def observe_evaluation():
+    """Observe first-episode poses and loads before the step can reset a finished world."""
+    last_leg = episode[T:, 0] + episode[T:, 11] * (stage[T:] + 1) >= episode[T:, 2]
+    finish_history.observe(robot.data.root_link_pose_w.torch[T:], last_leg, episode[T:, 5])
+    if args.course_trace:
+        pose = robot.data.root_link_pose_w.torch[recorded, :7].clone()
+        pose[:, :3] -= trace_origin
+        joints = robot.data.joint_pos.torch[recorded, moved]
+        loads = trace_sensor.data.net_normal_forces_w_history.torch[recorded].norm(dim=-1).amax(1)
+        frame = torch.cat((pose, joints, stage[recorded, None], loads), dim=1)
+        trace_frames.append(frame.masked_fill(~opening[recorded, None], torch.nan))
+        trace_length.add_(opening[recorded])
+    if args.drop_audit:
+        feet = robot.data.body_link_pose_w.torch[T:, foot_links, :3]
+        loads = drop_sensor.data.net_normal_forces_w_history.torch[T:, :, foot_sensors, 2].abs().amax(dim=1)
+        drops.observe(feet, loads, opening[T:] & last_leg & (stride[eval_task] > 0))
+
+
 def rollout(obs):
     """Collect a rollout: the training worlds explore and feed their learner, the evaluation worlds do neither."""
     for _ in range(args.steps):
@@ -1321,12 +1356,7 @@ def rollout(obs):
                 )
                 actions[evals[a]] = evaluation_actions(ppo, eval_input, evals[a])
         if args.frozen:
-            last_leg = episode[T:, 0] + episode[T:, 11] * (stage[T:] + 1) >= episode[T:, 2]
-            finish_history.observe(robot.data.root_link_pose_w.torch[T:], last_leg, episode[T:, 5])
-            if args.drop_audit:
-                feet = robot.data.body_link_pose_w.torch[T:, foot_links, :3]
-                loads = drop_sensor.data.net_normal_forces_w_history.torch[T:, :, foot_sensors, 2].abs().amax(dim=1)
-                drops.observe(feet, loads, opening[T:] & last_leg & (stride[eval_task] > 0))
+            observe_evaluation()
         obs, reward, terminated, truncated, _ = env.step(command())
         # Observation refresh can recompute the course and clear its one-step "advanced" state.
         # The transition retains the exact waypoint bonus that the environment paid for this action.
@@ -1507,6 +1537,11 @@ def rollout(obs):
         if args.frozen:
             stable = finish_history.finish(completed[T:], done[T:])
             evaluation["stable"].view(-1).index_add_(0, index, (counted & stable).float())
+            if args.course_trace:
+                terminal = counted[:replicas]
+                trace_success.logical_or_(terminal & completed[recorded])
+                trace_stable.logical_or_(terminal & stable[:replicas])
+                trace_flags.logical_or_(terminal[:, None] & end_flags[recorded])
             # Where and how the evaluation episodes on courses end: on the segment after the waypoint they last
             # reached, and at the goal, out of time, or early (a fall, or off the tile).
             ended = counted & (stride[eval_task] > 0)
@@ -1828,6 +1863,24 @@ for k in range(1, args.iterations + 1):
         for ppo in learners:
             ppo.watch.zero_()
 print(f"TRAIN {time.perf_counter() - begin:.1f} s, graphs {env.num_graphs}")
+if args.course_trace:
+    if opening[recorded].any():
+        raise RuntimeError("Incomplete course trace. Increase evaluation iterations to cover every deadline.")
+    np.savez_compressed(
+        args.course_trace,
+        frames=torch.stack(trace_frames).cpu().numpy(),
+        length=trace_length.cpu().numpy(),
+        success=trace_success.cpu().numpy(),
+        stable=trace_stable.cpu().numpy(),
+        terms=trace_flags.cpu().numpy(),
+        term_names=np.array(terminations),
+        joint_names=np.array([robot.joint_names[joint] for joint in moved]),
+        contact_names=np.array(trace_sensor.body_names),
+        task_names=np.array(names),
+        eval_task=eval_task[:replicas].cpu().numpy(),
+        rung=rung[:replicas].cpu().numpy(),
+        step_dt=env.step_dt,
+    )
 if args.save:
     torch.save(learners[0].agent.state_dict(), args.save)
 if args.video:

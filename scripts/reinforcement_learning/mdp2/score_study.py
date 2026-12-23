@@ -74,7 +74,7 @@ def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range):
         if (stable < 0).any() or (stable > hits).any() or ends[:, 0].sum() != hits.sum() or ends.sum() != 64:
             raise ValueError(f"Invalid outcome totals for {task} in {path}")
         rows.append([hits.sum() / 64, stable.sum() / 64, hits[0] / 32, hits[1] / 32])
-    return np.asarray(rows), {k: v for k, v in config.items() if k not in ("load", "out")}
+    return np.asarray(rows), {k: v for k, v in config.items() if k not in ("load", "out", "course_trace")}
 
 
 def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bool):
