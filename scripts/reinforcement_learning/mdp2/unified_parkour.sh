@@ -38,6 +38,8 @@ case "$method" in
     uniform|transfer|progress|deficit) opts=(--allocation "$method") ;;
     uniform_stop|transfer_stop|progress_stop|deficit_stop)
         opts=(--allocation "${method%_stop}" --quiet_finish) ;;
+    uniform_walk|transfer_walk|progress_walk|deficit_walk)
+        opts=(--allocation "${method%_walk}" --vary_walk_distance) ;;
     transfer_original|transfer_even|transfer_forward|transfer_forward_even)
         # Same six task slots, terrain origins, and ascent references in every cell.
         # Only the two descent references and the reset distribution for their trackers vary.

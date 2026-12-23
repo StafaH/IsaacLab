@@ -36,6 +36,7 @@ def check_method(method: str, config: dict):
         "shuffled",
         "goal",
         "stop",
+        "walk",
     ):
         raise ValueError(f"Unknown condition {method}")
     expected = {
@@ -44,9 +45,10 @@ def check_method(method: str, config: dict):
         "shuffle_allocation": variant == "shuffled",
         "share": 0.0 if variant == "goal" else 0.25,
         "quiet_finish": variant == "stop",
+        "vary_walk_distance": variant == "walk",
     }
     for key, value in expected.items():
-        if config.get(key, False if key == "quiet_finish" else None) != value:
+        if config.get(key, False if key in ("quiet_finish", "vary_walk_distance") else None) != value:
             raise ValueError(f"Incorrect {key} for {method}")
     return set(expected)
 
@@ -57,6 +59,8 @@ def training_settings(path: Path, seed: int):
     config = run["args"]
     if config["seed"] != seed or config["frozen"] or not config["course_offsets"]:
         raise ValueError(f"Expected training seed {seed} with the terrain curriculum in {path}")
+    if config.pop("drop_probe", None) is not None:
+        raise ValueError(f"Unexpected drop probe during training in {path}")
     if any(config.get(key) for key in ("teacher", "teacher_log", "load", "distill", "replay_allocation")):
         raise ValueError(f"Expected a random initial policy in {path}")
     if Path(config["save"]).stem != path.stem or run["history"][-1]["iteration"] != config["iterations"]:
@@ -99,9 +103,11 @@ def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range):
         if (stable < 0).any() or (stable > hits).any() or ends[:, 0].sum() != hits.sum() or ends.sum() != 64:
             raise ValueError(f"Invalid outcome totals for {task} in {path}")
         rows.append([hits.sum() / 64, stable.sum() / 64, hits[0] / 32, hits[1] / 32])
-    # A newer evaluator can measure terminal speed. It never shapes evaluation rewards.
-    if config.pop("quiet_finish", False):
-        raise ValueError(f"Unexpected training reward setting during evaluation in {path}")
+    # The standard evaluation never intervenes on the initial state, controller or reward.
+    if config.pop("drop_probe", None) is not None:
+        raise ValueError(f"Unexpected drop probe during evaluation in {path}")
+    if config.pop("quiet_finish", False) or config.pop("vary_walk_distance", False):
+        raise ValueError(f"Unexpected training condition during evaluation in {path}")
     return np.asarray(rows), {k: v for k, v in config.items() if k not in ("load", "out", "course_trace")}
 
 

@@ -10,6 +10,21 @@ import torch
 from torch.nn import functional as F
 
 
+def vary_walk_distance(
+    offset: torch.Tensor, eligible: torch.Tensor, segment: torch.Tensor, fraction: torch.Tensor, radius: float
+) -> torch.Tensor:
+    """Start flat practice at a uniform remaining distance outside the waypoint radius.
+
+    Keep the waypoint direction and all later targets. No shortened walk should grant
+    a waypoint at reset or change a displaced start, a full attempt, or a motion task.
+    """
+    length = segment.norm(dim=-1)
+    scale = fraction * (length - radius).clamp_min(0.0) / length.clamp_min(radius)
+    result = offset.clone()
+    result[:, :2] = torch.where(eligible[:, None], segment * scale[:, None], offset[:, :2])
+    return result
+
+
 def tournament(scores: torch.Tensor, eligible: torch.Tensor) -> torch.Tensor:
     """Distribution of the better of two uniform draws with replacement, breaking ties uniformly.
 

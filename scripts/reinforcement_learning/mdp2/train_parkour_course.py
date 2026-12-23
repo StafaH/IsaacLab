@@ -29,7 +29,7 @@ import numpy as np
 import torch
 import warp as wp
 from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, stillness
-from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
+from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
 from isaaclab_experimental import mdp2
 from parkour_clips import standing_windows
@@ -108,6 +108,9 @@ parser.add_argument(
 )
 parser.add_argument("--full_courses", default="", help="Training course IDs for fixed full runs from waypoint zero")
 parser.add_argument("--course_offsets", default="", help="Route ID offsets from flat to full height, ending in 0")
+parser.add_argument(
+    "--vary_walk_distance", action="store_true", help="Vary the first walking distance of flat practice episodes"
+)
 parser.add_argument("--smooth", type=float, default=0.5, help="Weight of the last trial in the success of a task")
 parser.add_argument("--gate", action="store_true", help="Give a kind of world to a task only when it can teach it")
 parser.add_argument(
@@ -340,6 +343,8 @@ if args.course_offsets and (
     parser.error("The terrain curriculum trains a random policy from demonstrations with no pretrained weights or logs")
 if args.allocation == "transfer" and not args.full_courses:
     parser.error("Transfer allocation requires --full_courses")
+if args.vary_walk_distance and not (args.full_courses and args.course_offsets):
+    parser.error("Varying walking distances requires a course ladder starting on flat terrain")
 if (args.allocation_role != "both" or args.shuffle_allocation) and (
     not args.full_courses or args.allocation == "uniform"
 ):
@@ -723,6 +728,15 @@ if args.full_courses:
         if not seen[stages].all() or stages.unique().numel() != stages.numel():
             parser.error("The terrain curriculum needs disjoint training courses at every level")
         terrain_ladder = CourseLadder(stages.repeat(1, full_count // len(ids)), is_tower, kind_seen)
+        if args.vary_walk_distance:
+            flat_tasks = torch.zeros_like(seen)
+            for index in stages[0].tolist():
+                clip, level, _ = names[index].split()
+                with open(os.path.join(MOTIONS_DIR, f"{clip}_{level}.json")) as file:
+                    if len(json.load(file)["boxes"]) != 1:
+                        parser.error("Varying walking distances requires a first level with only a floor slab")
+            flat_tasks[stages[0]] = True
+            walk_radius = max(args.radius, cfg.task.quantities["course"].params["radius"])
         kind_seen = terrain_ladder.mask()
         task_shares.copy_(kind_seen.float() / kind_seen.sum(1, keepdim=True))
         full_tasks.copy_(terrain_ladder.routes())
@@ -873,7 +887,16 @@ def draw():
         frame = torch.where(sgs, course_start(drawn, waypoint), frame)
         away = torch.where(sgs, slot == WMAX, away)
         sgs_next.copy_(torch.where(sgs, start_index, -1))
-    offset = away[:, None] * (2.0 * torch.rand(T, 3, device=DEVICE) - 1.0) * offset_range
+    sample = torch.rand(T, 3, device=DEVICE)
+    offset = away[:, None] * (2.0 * sample - 1.0) * offset_range
+    if args.vary_walk_distance:
+        # Reuse the unused x draw of a non-displaced start. The other worlds retain
+        # the same random stream, training layout and start distribution.
+        eligible = flat_tasks[drawn] & ~away & (kind == 0)
+        eligible[:full_count] = False
+        target = torch.minimum(frame + stride[drawn], task[:, 2])
+        segment = root_pose[target, :2] - root_pose[frame, :2]
+        offset = vary_walk_distance(offset, eligible, segment, sample[:, 0], walk_radius)
     pending[:T] = write_episodes(task, frame, kind.float(), offset, drawn)
     origin[:T] = tile_origin[task[:, 0]]
     meta["next_task"][:T] = drawn
