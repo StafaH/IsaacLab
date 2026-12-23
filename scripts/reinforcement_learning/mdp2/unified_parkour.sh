@@ -26,16 +26,36 @@ for level in {0..7}; do
 done
 if [[ $method == prepare ]]; then
     uv run --no-sync python "$scripts/make_long_courses.py" "$root/v20/motions" "$PARKOUR_MOTIONS" 24 "$sets"
-    exit
 fi
+clips=0,5,22,23
+up=0,5,22,23
+down=0,5
+if [[ ${HEIGHT_STUDY:-0} == 1 ]]; then
+    # The terrain grid has one common level. Give additional recordings their own tiles
+    # without rescaling a pose or box. IDs encode 1000 times the source level plus clip ID.
+    for spec in 924:24:0.9 1020:20:1.0 1024:24:1.0; do
+        IFS=: read -r id original level <<< "$spec"
+        for ext in csv json; do
+            src="$PARKOUR_MOTIONS/climb_${original}_z$level.$ext"
+            dst="$PARKOUR_MOTIONS/climb_${id}_z0.8.$ext"
+            if [[ $method == prepare ]]; then ln -s "$(realpath -e "$src")" "$dst"; fi
+            if [[ ! $dst -ef $src ]]; then
+                echo "Prepare a separate run root with HEIGHT_STUDY=1 for $spec" >&2
+                exit 2
+            fi
+        done
+    done
+    clips=0,5,15,22,23,24,924,1020,1024
+    up=0,5,22,23,1020,1024
+    down=0,5,15,24,924,1020
+fi
+if [[ $method == prepare ]]; then exit 0; fi
 : "${PARKOUR_ROBOT_USD:?}"
 seed=$3
 prefix=$out/${method}_s$seed
 share=0.25
-clips=0,5,22,23
-down=0,5
 case "$method" in
-    uniform|transfer|progress|deficit) opts=(--allocation "$method") ;;
+    uniform|transfer|progress|deficit|height) opts=(--allocation "$method") ;;
     uniform_stop|transfer_stop|progress_stop|deficit_stop)
         opts=(--allocation "${method%_stop}" --quiet_finish) ;;
     uniform_walk|transfer_walk|progress_walk|deficit_walk)
@@ -56,12 +76,13 @@ case "$method" in
     *) exit 2 ;;
 esac
 IFS=, read -ra routes <<< "$courses"
-# Six clip tasks plus all courses. Each gets the same number of complete evaluation ladders.
-eval_worlds=$(( (6 + ${#routes[@]}) * 8 ))
+IFS=, read -ra references <<< "$up,$down"
+# Each task gets the same number of complete evaluation ladders.
+eval_worlds=$(( (${#references[@]} + ${#routes[@]}) * 8 ))
 uv run --no-sync python "$scripts/train_parkour_course.py" \
     --gains stiff --residual_rad 0.5 --ema 0.5 --damping 0.1 --hidden 512 256 128 --actor full --root_height world \
     --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --hard 1 --impact_limit 1500 --contact_grace 10 \
-    --clips "$clips" --levels 0.8 --goals up,down --up_clips 0,5,22,23 --down_clips "$down" --down_start top \
+    --clips "$clips" --levels 0.8 --goals up,down --up_clips "$up" --down_clips "$down" --down_start top \
     --courses "$courses" --holdout_clips "$dev" --full_courses "$full" --course_offsets "${offsets}0" --share "$share" \
     --segment 12 --deadline segment --action_rate 0.1 --power 0.3 --starts frontier --transition_weight 3 \
     --failed 0.75 --progress 5 --foot_clearance 12 --upright 3 --hold 6 --landing 4 --recovery_steps 10 \

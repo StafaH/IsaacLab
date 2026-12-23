@@ -1,0 +1,90 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Allocate tracking resets from failures in the separate whole-course training worlds."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from course_transfer import tournament
+
+
+def steps_between_surfaces(layout: dict, waypoints: np.ndarray) -> np.ndarray:
+    """Signed step at each target, independent of changes in the standing pose or heading."""
+    surface = np.zeros(len(waypoints))
+    for box in layout["boxes"]:
+        center, size = np.array(box["centre"]), np.array(box["size"])
+        c, s = np.cos(box["yaw"]), np.sin(box["yaw"])
+        local = (waypoints[:, :2] - center[:2]) @ np.array([[c, -s], [s, c]])
+        inside = (np.abs(local) <= size[:2] / 2).all(axis=1)
+        surface[inside] = np.maximum(surface[inside], center[2] + size[2] / 2)
+    return np.diff(surface)
+
+
+def clip_step(layout: dict, direction: str) -> float:
+    """Represent an up or down task by its largest single step above the supporting slab."""
+    heights = [box["size"] for box in layout["boxes"]]
+    slab = max((z for x, y, z in heights if min(x, y) >= 3.0), default=0.0)
+    platforms = sorted(z for x, y, z in heights if min(x, y) < 3.0)
+    if not platforms or platforms[0] <= slab or direction not in ("up", "down"):
+        raise ValueError("Expected an ascent or descent with at least one step above the floor")
+    height = max(np.diff([slab, *platforms]))
+    return float(height if direction == "up" else -height)
+
+
+class HeightMatching:
+    """Draw a failed leg, then prefer the closer of two uniform demonstrations.
+
+    Signed height similarity is one minus the absolute difference divided by the sum of
+    magnitudes. Opposite directions tie at zero. A turn or flat walk has no preferred clip.
+    Precompute the exact tournament probability for every training leg, including ties.
+    The tracker gets the average of those distributions over the last interval of failures.
+    """
+
+    def __init__(self, steps: torch.Tensor, clips: torch.Tensor):
+        self.ids = clips.nonzero().flatten()
+        if not self.ids.numel():
+            raise ValueError("Height matching requires at least one tracking task")
+        reference = clips[self.ids]
+        query = steps.flatten()[:, None]
+        scores = 1 - (query - reference).abs() / (query.abs() + reference.abs())
+        self.votes = tournament(scores, torch.ones_like(scores, dtype=torch.bool))
+        self.failures = torch.zeros_like(steps)
+        self.steps = steps
+        self.clips = clips
+
+    @classmethod
+    def from_layouts(cls, folder, names, stages, tracking, max_legs):
+        """Read only the training courses on the ladder and eligible motion tasks."""
+        steps = np.zeros((len(names), max_legs), dtype=np.float32)
+        clips = np.zeros(len(names), dtype=np.float32)
+        for i in stages.unique().tolist() + tracking.nonzero().flatten().tolist():
+            clip, level, kind = names[i].split()
+            stem = Path(folder) / f"{clip}_{level}"
+            layout = json.loads(Path(f"{stem}.json").read_text())
+            if kind == "course":
+                course = layout["course"]
+                poses = np.loadtxt(f"{stem}.csv", delimiter=",", usecols=(0, 1))
+                waypoints = poses[course["first"] :: course["stride"]][: course["waypoints"]]
+                steps[i, : course["waypoints"] - 1] = steps_between_surfaces(layout, waypoints)
+            else:
+                clips[i] = clip_step(layout, kind)
+        return cls(torch.as_tensor(steps, device=tracking.device), torch.as_tensor(clips, device=tracking.device))
+
+    def record(self, tasks, reached, lost):
+        """Charge each failed full start once to its next target, including the last goal hold."""
+        index = tasks * self.failures.shape[1] + reached.long()
+        self.failures.view(-1).index_add_(0, index, lost.float())
+
+    def read(self):
+        """Return reset probabilities in task order and clear the interval, using uniform for no losses."""
+        votes = self.failures.flatten() @ self.votes
+        total = self.failures.sum()
+        weights = torch.zeros_like(self.clips)
+        weights[self.ids] = torch.where(total > 0, votes / total.clamp_min(1), 1.0 / self.ids.numel())
+        self.failures.zero_()
+        return weights

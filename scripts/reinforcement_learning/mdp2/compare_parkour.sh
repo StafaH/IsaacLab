@@ -13,8 +13,16 @@ shift
 if [[ $# == 0 ]]; then set -- 180; fi
 scripts=$(dirname "$0")
 out=$root/scratch
+if [[ ${HEIGHT_STUDY:-0} == 1 && ( -n ${CONTROL_SAMPLER:-} || ${WALK_STUDY:-0} == 1 || ${DESCENT_STUDY:-0} == 1 ) ]]; then
+    echo "Use HEIGHT_STUDY separately from other comparisons" >&2
+    exit 2
+fi
 if [[ ! -d $out/motions ]]; then bash "$scripts/unified_parkour.sh" "$root" prepare; fi
 methods=(uniform deficit progress transfer)
+# Same practice rule in all cells. Only the tracking sampler differs.
+if [[ ${HEIGHT_STUDY:-0} == 1 ]]; then
+    methods=(deficit_practice deficit height height_shuffled)
+fi
 if [[ ${WALK_STUDY:-0} == 1 ]]; then
     if [[ -n ${CONTROL_SAMPLER:-} || ${DESCENT_STUDY:-0} == 1 ]]; then
         echo "Use WALK_STUDY separately from CONTROL_SAMPLER or DESCENT_STUDY" >&2

@@ -29,7 +29,7 @@ def crossed_interval(delta: np.ndarray):
 def check_method(method: str, config: dict):
     """Only allow differences in the sampler or the explicitly named control."""
     rule, _, variant = method.partition("_")
-    if rule not in ("uniform", "progress", "deficit", "transfer") or variant not in (
+    if rule not in ("uniform", "progress", "deficit", "transfer", "height") or variant not in (
         "",
         "clips",
         "practice",
@@ -39,6 +39,8 @@ def check_method(method: str, config: dict):
         "walk",
     ):
         raise ValueError(f"Unknown condition {method}")
+    if rule == "height" and variant not in ("", "shuffled"):
+        raise ValueError(f"Unknown height matching condition {method}")
     expected = {
         "allocation": rule,
         "allocation_role": variant if variant in ("clips", "practice") else "both",
@@ -66,6 +68,8 @@ def training_settings(path: Path, seed: int):
     if Path(config["save"]).stem != path.stem or run["history"][-1]["iteration"] != config["iterations"]:
         raise ValueError(f"Expected a final training report in {path}")
     held = ~np.array(run["seen"])
+    if config["allocation"] == "height":
+        verify_matching(run, held)
     previous = 0
     for row in run["history"]:
         counts = np.asarray(row["transitions_by_task"])
@@ -78,6 +82,42 @@ def training_settings(path: Path, seed: int):
     variable = check_method(path.stem.removesuffix(f"_s{seed}"), config) | {"out", "save", "seed"}
     settings = {key: value for key, value in config.items() if key not in variable}
     return settings, {task for task, seen in zip(run["tasks"], run["seen"], strict=True) if seen}
+
+
+def verify_matching(run: dict, held: np.ndarray):
+    """Reconstruct tracking probabilities independently from the preceding interval of full-course losses."""
+    config = run["args"]
+    if config["interval"] != config["log_interval"]:
+        raise ValueError("Log every allocation interval to check matching")
+    first = run["history"][0]
+    legs = np.asarray(first["full/step_heights"], np.float32)
+    clips = np.asarray(first["clip/step_heights"], np.float32)
+    eligible = clips != 0
+    courses = np.array([name.endswith(" course") for name in run["tasks"]])
+    if not eligible.any() or eligible[held | courses].any() or legs[held | ~courses].any():
+        raise ValueError("Invalid matching library or terrain")
+    # Count ordered pairs won by each clip. Use the same precision as the training geometry.
+    target = legs.reshape(-1, 1)
+    candidates = clips[eligible]
+    distance = np.abs(target - candidates) / (np.abs(target) + np.abs(candidates))
+    score = 1 - distance
+    higher = score[:, :, None] > score[:, None, :]
+    tied = score[:, :, None] == score[:, None, :]
+    votes = (2 * higher.sum(2) + tied.sum(2)) / len(candidates) ** 2
+    uniform = np.full(len(candidates), 1 / len(candidates))
+    expected = uniform
+    for row in run["history"]:
+        weights = np.asarray(row["task_shares"])[1]
+        observed = weights[eligible]
+        if config["shuffle_allocation"]:
+            observed, expected = np.sort(observed), np.sort(expected)
+        if weights[~eligible].any() or not np.allclose(observed, expected, atol=1e-6):
+            raise ValueError(f"Tracking weights disagree with prior failures at update {row['iteration']}")
+        failed = np.asarray(row["full/failed_legs"])
+        losses = np.array(row["full/episodes"]) @ (1 - np.array(row["full/completion"]))
+        if failed[held | ~courses].any() or (failed < 0).any() or failed.sum() != round(losses):
+            raise ValueError(f"Invalid failed leg counts at update {row['iteration']}")
+        expected = failed.ravel() @ votes / failed.sum() if failed.any() else uniform
 
 
 def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range):

@@ -28,6 +28,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 import warp as wp
+from course_matching import HeightMatching
 from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, stillness
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
@@ -92,8 +93,8 @@ parser.add_argument("--floor", type=float, default=0.05, help="Smallest share of
 parser.add_argument(
     "--allocation",
     default="uniform",
-    choices=["uniform", "deficit", "progress", "transfer"],
-    help="Sampling rule for practice tasks",
+    choices=["uniform", "deficit", "progress", "transfer", "height"],
+    help="Sampling rule for practice tasks. Height uses deficit for goal practice and matches clips to failed steps",
 )
 parser.add_argument(
     "--allocation_role",
@@ -104,7 +105,7 @@ parser.add_argument(
 parser.add_argument(
     "--shuffle_allocation",
     action="store_true",
-    help="Randomly reassign adaptive probabilities among eligible tasks in each role at every allocation interval",
+    help="Randomly reassign adaptive probabilities each interval. With height, shuffle only the tracking probabilities",
 )
 parser.add_argument("--full_courses", default="", help="Training course IDs for fixed full runs from waypoint zero")
 parser.add_argument("--course_offsets", default="", help="Route ID offsets from flat to full height, ending in 0")
@@ -343,6 +344,8 @@ if args.course_offsets and (
     parser.error("The terrain curriculum trains a random policy from demonstrations with no pretrained weights or logs")
 if args.allocation == "transfer" and not args.full_courses:
     parser.error("Transfer allocation requires --full_courses")
+if args.allocation == "height" and (not args.course_offsets or args.allocation_role != "both" or not args.share):
+    parser.error("Height matching requires a course ladder, both allocation roles and tracking worlds")
 if args.vary_walk_distance and not (args.full_courses and args.course_offsets):
     parser.error("Varying walking distances requires a course ladder starting on flat terrain")
 if (args.allocation_role != "both" or args.shuffle_allocation) and (
@@ -696,6 +699,7 @@ if args.schedule == "credit":
 # A reset probability and the resulting fraction of transitions differ when episode lengths vary.
 full_count = 0
 terrain_ladder = None
+matching = None
 transfer = None
 allocation_score = torch.zeros_like(task_shares)
 if args.shuffle_allocation:
@@ -728,6 +732,8 @@ if args.full_courses:
         if not seen[stages].all() or stages.unique().numel() != stages.numel():
             parser.error("The terrain curriculum needs disjoint training courses at every level")
         terrain_ladder = CourseLadder(stages.repeat(1, full_count // len(ids)), is_tower, kind_seen)
+        if args.allocation == "height":
+            matching = HeightMatching.from_layouts(MOTIONS_DIR, names, stages, kind_seen[1], WMAX)
         if args.vary_walk_distance:
             flat_tasks = torch.zeros_like(seen)
             for index in stages[0].tolist():
@@ -1573,6 +1579,8 @@ def rollout(obs):
             distance = (reached[:full_count] + success[:full_count]) / WAYPOINTS[running_tasks]
             if terrain_ladder is not None:
                 terrain_ladder.record(running_tasks, ended, distance)
+            if matching is not None:
+                matching.record(running_tasks, reached[:full_count], ended * (1 - success[:full_count]))
             full_stats.index_add_(1, full_family, torch.stack([ended, success[:full_count], ended * distance]))
         transition_counts.view(-1).index_add_(0, task_index, torch.ones_like(task_index))
         index = arm[:T] * 2 + meta["kind"][:T]
@@ -1721,7 +1729,7 @@ def schedule(k):
             base = min(max(base + (args.move if lead > 0.0 else -args.move), args.delta), 1.0 - args.delta)
         shares[0], shares[1] = base + args.delta, base - args.delta
         trials.append({"iteration": k, "score": score.tolist(), "base": base})
-    if args.schedule == "deficit" or args.allocation == "deficit":
+    if args.schedule == "deficit" or args.allocation in ("deficit", "height"):
         # Tracking worlds are for what the policy cannot do from the frames of the clip, goal worlds for what it
         # cannot do away from them: each kind gets worlds by the share of the evaluation worlds that still fail.
         on_clip, away = 1.0 - success_rate[:, : RUNGS - 1].mean(1), 1.0 - success_rate[:, RUNGS - 1]
@@ -1736,7 +1744,7 @@ def schedule(k):
         # they are wanted for both, where the policy succeeds in part.
         fails = 0.5 * (on_clip + away)
         wanted[0] = torch.where(goal_only, (1.1 - fails if args.gate else 1.0) * fails, wanted[0])
-        if args.allocation == "deficit":
+        if args.allocation in ("deficit", "height"):
             # A task gets the worlds of a kind by its share of what they are wanted for, and a few besides.
             # Exclude held-out and ineligible tasks before computing the exploration floor.
             wanted = wanted.masked_fill(~kind_seen, 0.0)
@@ -1755,7 +1763,11 @@ def schedule(k):
                 "base": base,
             }
         )
-    if args.shuffle_allocation:
+    if matching is not None:
+        task_shares[1].copy_(matching.read())
+        if args.shuffle_allocation:
+            task_shares[1:].copy_(shuffle_allocation(task_shares[1:], kind_seen[1:], shuffle_rng))
+    elif args.shuffle_allocation:
         task_shares.copy_(shuffle_allocation(task_shares, kind_seen, shuffle_rng))
     if args.allocation_role != "both":
         fixed = 0 if args.allocation_role == "clips" else 1
@@ -1853,6 +1865,11 @@ for k in range(1, args.iterations + 1):
             row["full/completion"] = (full_stats[1] / full_stats[0].clamp_min(1)).tolist()
             row["full/progress"] = (full_stats[2] / full_stats[0].clamp_min(1)).tolist()
             row["tracking_fraction"] = (transition_counts[1].sum() / transition_counts.sum()).item()
+            if matching is not None:
+                row["full/failed_legs"] = matching.failures.long().tolist()
+                if not history:
+                    row["full/step_heights"] = matching.steps.tolist()
+                    row["clip/step_heights"] = matching.clips.tolist()
             full_stats.zero_()
         if args.frozen:
             row["eval/stable_finishes"] = evaluation["stable"][leader].tolist()

@@ -14,11 +14,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from course_matching import HeightMatching, clip_step
 from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, stillness
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
 from score_courses import finish_speeds, mixed_losses, score_arrival_pair, score_drops
-from score_study import check_method
+from score_study import check_method, verify_matching
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
@@ -31,6 +32,7 @@ def test_control_names_must_match_the_training_recipe():
     check_method("progress_clips", dict(config, allocation_role="clips"))
     check_method("progress_stop", dict(config, quiet_finish=True))
     check_method("progress_walk", dict(config, vary_walk_distance=True))
+    check_method("height_shuffled", dict(config, allocation="height", shuffle_allocation=True))
     with pytest.raises(ValueError, match="Incorrect share"):
         check_method("progress_goal", config)
     with pytest.raises(ValueError, match="Incorrect allocation_role"):
@@ -257,6 +259,46 @@ def test_practice_scores_match_autograd_with_imitation_and_changing_tasks():
         torch.testing.assert_close(scores[task], torch.stack(cosines).mean(), atol=1e-6, rtol=1e-5)
 
 
+def test_height_matching_counts_each_loss_once_and_forgets_the_previous_interval():
+    # A flat start, two drops and a rise. The last row is ineligible for tracking.
+    steps = torch.tensor([[0.0, -0.58, -0.34, 0.4]]).expand(5, -1)
+    matcher = HeightMatching(steps, torch.tensor([0.4, 0.6, -0.35, -0.6, 0.0]))
+    matcher.record(torch.full((4,), 4), torch.tensor([0, 1, 1, 2]), torch.tensor([True, True, True, False]))
+    # The two ascents tie for last when the robot falls from 58 cm. Among the
+    # sixteen ordered pairs, the near descent wins seven and the far one five.
+    uniform = torch.tensor([0.25, 0.25, 0.25, 0.25, 0.0])
+    dropped = torch.tensor([2, 2, 5, 7, 0]) / 16
+    torch.testing.assert_close(matcher.read(), (uniform + 2 * dropped) / 3)
+    torch.testing.assert_close(matcher.read(), uniform)
+    matcher.record(torch.tensor([4]), torch.tensor([3]), torch.tensor([True]))
+    torch.testing.assert_close(matcher.read(), torch.tensor([7, 5, 2, 2, 0]) / 16)
+
+
+def test_matching_audit_uses_the_prior_interval_and_checks_shuffled_weights():
+    first = {
+        "iteration": 100,
+        "full/step_heights": [[0], [0], [-0.58]],
+        "clip/step_heights": [0.4, -0.58, 0],
+        "task_shares": [[0, 0, 1], [0.5, 0.5, 0]],
+        "full/episodes": [2, 0],
+        "full/completion": [0.5, 0],
+        "full/failed_legs": [[0], [0], [1]],
+    }
+    second = dict(first, iteration=200, task_shares=[[0, 0, 1], [0.25, 0.75, 0]])
+    config = dict(interval=100, log_interval=100, shuffle_allocation=False)
+    run = dict(args=config, tasks=["a up", "b down", "c course"], history=[first, second])
+    held = np.zeros(3, dtype=bool)
+    verify_matching(run, held)
+    second["task_shares"][1] = [0.75, 0.25, 0]
+    with pytest.raises(ValueError, match="prior failures at update 200"):
+        verify_matching(run, held)
+    config["shuffle_allocation"] = True
+    verify_matching(run, held)
+    second["full/failed_legs"] = [[0], [0], [2]]
+    with pytest.raises(ValueError, match="failed leg counts"):
+        verify_matching(run, held)
+
+
 def test_tournament_excludes_held_out_winner_and_splits_ties():
     scores = torch.tensor([[0.0, 1.0, 1.0, 5.0]])
     eligible = torch.tensor([[True, True, True, False]])
@@ -296,6 +338,19 @@ def courses(tmp_path, monkeypatch):
         return out
 
     return generate
+
+
+def test_height_matching_uses_the_supporting_surface_and_only_training_files(courses):
+    out = courses("drop@0.58+200:8400-8400,lines@0.0+10000:6000-6000")
+    names = ["climb_26 z0.8 up", "climb_8600 z0.8 course", "climb_16000 z0.8 course", "unread z0.8 course"]
+    matching = HeightMatching.from_layouts(
+        out, names, torch.tensor([[2], [1]]), torch.tensor([True, False, False, False]), 10
+    )
+    torch.testing.assert_close(matching.clips, torch.tensor([0.78, 0.0, 0.0, 0.0]))
+    torch.testing.assert_close(matching.steps[1, :2], torch.tensor([0.58, -0.58]))
+    assert matching.steps[2:].count_nonzero() == 0
+    stairs = {"boxes": [{"size": [1, 1, 0.56]}, {"size": [1, 1, 0.27]}]}
+    assert clip_step(stairs, "down") == pytest.approx(-0.29)
 
 
 def test_course_preserves_stance_height_above_each_surface(courses):
