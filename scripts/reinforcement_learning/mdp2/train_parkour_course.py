@@ -28,7 +28,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 import warp as wp
-from course_outcomes import DropHistory, FinishHistory, completed_goal
+from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, stillness
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
 from isaaclab_experimental import mdp2
@@ -239,6 +239,7 @@ parser.add_argument(
 parser.add_argument(
     "--hold", type=float, default=0.0, help="Reward per second of staying upright at the final course target"
 )
+parser.add_argument("--quiet_finish", action="store_true", help="Discount the hold reward for root and ankle motion")
 parser.add_argument("--landing", type=float, default=0.0, help="Credit per foot for a controlled landing after a drop")
 parser.add_argument(
     "--foot_clearance", type=float, default=0.0, help="Credit per foot for clearing the edge of an ascending segment"
@@ -1188,6 +1189,8 @@ if args.frozen:
     evaluation["stable"] = zeros(A, TASKS, RUNGS)
     evaluation["settled"] = zeros(A, TASKS, RUNGS)
     evaluation["lost_finish"] = zeros(A, TASKS, RUNGS)
+    evaluation["speed"] = zeros(A, TASKS, RUNGS, 2)
+    finish_motion = FinishMotion(E, steps(1.0), DEVICE)
     final_target = root_pose[tasks[eval_task, 2], :3] + tile_origin[tasks[eval_task, 0]]
     finish_history = FinishHistory(final_target, steps(1.0), **cfg.task.quantities["at_goal"].params)
 if args.course_trace:
@@ -1239,6 +1242,10 @@ goal_distance = torch.full((T,), torch.nan, device=DEVICE)
 goal_stage = torch.zeros(T, device=DEVICE)
 if args.hold and not args.progress:
     parser.error("--hold requires --progress")
+if args.quiet_finish and (not args.hold or args.radius <= 0):
+    parser.error("--quiet_finish requires --hold and a positive goal radius")
+if args.quiet_finish or args.frozen:
+    finish_links = [body_names.index(name) for name in ("pelvis", "left_ankle_roll_link", "right_ankle_roll_link")]
 if args.foot_clearance or args.landing:
     if not args.progress:
         parser.error("Foot placement rewards require --progress")
@@ -1315,6 +1322,7 @@ def observe_evaluation():
     """Observe first-episode poses and loads before the step can reset a finished world."""
     last_leg = episode[T:, 0] + episode[T:, 11] * (stage[T:] + 1) >= episode[T:, 2]
     finish_history.observe(robot.data.root_link_pose_w.torch[T:], last_leg, episode[T:, 5])
+    finish_motion.observe(robot.data.body_link_vel_w.torch[T:, finish_links, :3])
     if args.course_trace:
         pose = robot.data.root_link_pose_w.torch[recorded, :7].clone()
         pose[:, :3] -= trace_origin
@@ -1327,6 +1335,15 @@ def observe_evaluation():
         feet = robot.data.body_link_pose_w.torch[T:, foot_links, :3]
         loads = drop_sensor.data.net_normal_forces_w_history.torch[T:, :, foot_sensors, 2].abs().amax(dim=1)
         drops.observe(feet, loads, opening[T:] & last_leg & (stride[eval_task] > 0))
+
+
+def hold_reward(final, delta, upright):
+    """Keep the original goal tolerances, upper bound and cost of a missed goal."""
+    near = (delta[:, :2].norm(dim=-1) < args.radius) & (delta[:, 2].abs() < 0.15)
+    reward = args.hold * env.step_dt * (final & upright & near).float()
+    if args.quiet_finish:
+        reward *= stillness(robot.data.body_link_vel_w.torch[:T, finish_links, :3], args.radius)
+    return reward
 
 
 def rollout(obs):
@@ -1454,8 +1471,7 @@ def rollout(obs):
                 pose = robot.data.root_link_pose_w.torch[:T]
                 delta = pose[:, :3] - goal
                 upright = pose[:, 3:5].square().sum(-1) < 0.05
-                near = (delta[:, :2].norm(dim=-1) < args.radius) & (delta[:, 2].abs() < 0.15)
-                shaping += args.hold * env.step_dt * (final & upright & near).float()
+                shaping += hold_reward(final, delta, upright)
             learned[:T] += shaping
             goal_distance.copy_(torch.where(reset, torch.nan, distance))
         if args.bank:
@@ -1544,6 +1560,7 @@ def rollout(obs):
             evaluation["lost_finish"].view(-1).index_add_(0, index, (held & ~completed[T:]).float())
             stable = finish_history.finish(completed[T:], done[T:])
             evaluation["stable"].view(-1).index_add_(0, index, (counted & stable).float())
+            evaluation["speed"].view(-1, 2).index_add_(0, index, finish_motion.finish(counted & stable))
             if args.course_trace:
                 terminal = counted[:replicas]
                 trace_success.logical_or_(terminal & completed[recorded])
@@ -1798,6 +1815,7 @@ for k in range(1, args.iterations + 1):
             row["eval/stable_finishes"] = evaluation["stable"][leader].tolist()
             row["eval/settled"] = evaluation["settled"][leader].tolist()
             row["eval/lost_finish"] = evaluation["lost_finish"][leader].tolist()
+            row["eval/held_speed_sum"] = evaluation["speed"][leader].tolist()
         if args.drop_audit:
             row["eval/drop_milestones"] = drop_counts.tolist()
         if down_windows:

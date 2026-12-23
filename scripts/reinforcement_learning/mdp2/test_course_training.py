@@ -14,10 +14,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from course_outcomes import DropHistory, FinishHistory, completed_goal
+from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, stillness
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
-from score_courses import mixed_losses
+from score_courses import finish_speeds, mixed_losses
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
@@ -57,6 +57,31 @@ def test_continuous_finish_cannot_span_an_excursion_or_a_reset():
     pose[2, 2] = 0.2
     history.observe(pose, torch.tensor([True, True, True, False]), radius)
     assert history.finish(all_worlds, all_worlds).tolist() == [True, False, False, False]
+
+
+def test_stillness_discounts_marching_even_with_a_stationary_pelvis():
+    velocity = torch.zeros(3, 3, 3)
+    velocity[1, 1:, 0] = 0.3
+    velocity[2, :, 1] = -0.3
+    torch.testing.assert_close(stillness(velocity, 0.3), torch.tensor([1.0, 0.6, 0.5]))
+
+
+def test_finish_speeds_pool_held_episodes_and_exclude_earlier_motion():
+    history = FinishMotion(2, steps=2, device="cpu")
+    velocity = torch.zeros(2, 3, 3)
+    history.observe(velocity + 100)
+    velocity[0, :, 0] = torch.tensor([1.0, 2.0, -4.0])
+    velocity[1] = torch.nan
+    history.observe(velocity)
+    history.observe(-velocity)
+    speeds = history.finish(torch.tensor([True, False]))
+    torch.testing.assert_close(speeds, torch.tensor([[1.0, 3.0], [0.0, 0.0]]))
+    values = np.zeros((1, 5, 2))
+    values[0, 0] = speeds[0].numpy()
+    row = {"eval/held_speed_sum": values}
+    assert "root 0.250, ankles 0.750" in finish_speeds(row, [0], np.array([[1, 3]]))
+    with pytest.raises(ValueError, match="without a held finish"):
+        finish_speeds(row, [0], np.array([[0, 3]]))
 
 
 def test_a_previous_hold_can_be_lost_before_the_deadline():

@@ -13,6 +13,35 @@ def completed_goal(goal_reward: torch.Tensor, flags: torch.Tensor, deadline_inde
     return (goal_reward > 0) & flags[:, deadline_index] & (flags.count_nonzero(dim=1) == 1) & ~truncated
 
 
+def stillness(velocity: torch.Tensor, radius: float) -> torch.Tensor:
+    """Scale the hold reward by motion relative to one goal radius per second.
+
+    Use the root and both ankles. Holding the pelvis fixed while marching in place
+    should earn less than standing still. No extra reward is available outside the goal.
+    """
+    mean_square = velocity.square().sum(-1).mean(-1)
+    return (1.0 + mean_square / radius**2).reciprocal().nan_to_num()
+
+
+class FinishMotion:
+    """Measure mean root and ankle speeds in the final second of each held finish."""
+
+    def __init__(self, worlds: int, steps: int, device):
+        self.window = torch.zeros(steps, worlds, 2, device=device)
+        self.cursor = 0
+
+    def observe(self, velocity: torch.Tensor):
+        """Record speed magnitudes before stepping, with the root first, then the two ankles."""
+        speed = velocity.norm(dim=-1)
+        self.window[self.cursor, :, 0] = speed[:, 0]
+        self.window[self.cursor, :, 1] = speed[:, 1:].mean(1)
+        self.cursor = (self.cursor + 1) % len(self.window)
+
+    def finish(self, held: torch.Tensor):
+        """A held finish guarantees every slot was written in the same episode."""
+        return self.window.mean(0).masked_fill(~held[:, None], 0.0)
+
+
 class FinishHistory:
     """Track consecutive control intervals inside the last goal until the terminal transition."""
 

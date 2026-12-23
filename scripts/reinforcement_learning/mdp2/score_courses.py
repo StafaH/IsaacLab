@@ -53,6 +53,19 @@ def describe_mixed(data, indices, hits, starts):
             print(f"  {label}, failure flags (can overlap) {terms or 'none'}")
 
 
+def finish_speeds(row, indices, counts):
+    """Pool only episodes that held the final goal throughout the motion measurement."""
+    values = np.asarray(row["eval/held_speed_sum"])[indices][:, [0, 4]]
+    if values.shape != (*counts.shape, 2) or not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError("Expected nonnegative root and ankle speed sums for both starts")
+    if values[counts == 0].any():
+        raise ValueError("Speed without a held finish")
+    if not counts.sum():
+        return ""
+    root, ankles = values.sum((0, 1)) / counts.sum()
+    return f", mean speed during held finishes (m/s) root {root:.3f}, ankles {ankles:.3f}"
+
+
 def score(path: Path, first: int, size: int):
     """Read one balanced report with a single terminal log interval."""
     data = json.loads(path.read_text())
@@ -94,6 +107,8 @@ def score(path: Path, first: int, size: int):
             ):
                 raise ValueError(f"Inconsistent earlier holds in {path}")
             stable += f", held at any time {int(settled.sum())}, then failed {int(lost.sum())}"
+            if "eval/held_speed_sum" in row:
+                stable += finish_speeds(row, indices, counts)
     print(
         f"{path.stem} {hits.sum()}/{2 * expected * size} ({rates.mean():.1%}),"
         f" nominal {rates[:, 0].mean():.1%}, perturbed {rates[:, 1].mean():.1%},"
