@@ -30,7 +30,7 @@ import numpy as np
 import torch
 import warp as wp
 from course_matching import HeightMatching
-from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, stillness
+from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, link_linear_velocity, stillness
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
 from isaaclab_experimental import mdp2
@@ -1420,7 +1420,7 @@ def observe_evaluation():
     """Observe first-episode poses and loads before the step can reset a finished world."""
     last_leg = episode[T:, 0] + episode[T:, 11] * (stage[T:] + 1) >= episode[T:, 2]
     finish_history.observe(robot.data.root_link_pose_w.torch[T:], last_leg, episode[T:, 5])
-    finish_motion.observe(robot.data.body_link_vel_w.torch[T:, finish_links, :3])
+    finish_motion.observe(link_linear_velocity(robot.data, slice(T, None), finish_links))
     if args.course_trace:
         pose = robot.data.root_link_pose_w.torch[recorded, :7].clone()
         pose[:, :3] -= trace_origin
@@ -1440,7 +1440,7 @@ def hold_reward(final, delta, upright):
     near = (delta[:, :2].norm(dim=-1) < args.radius) & (delta[:, 2].abs() < 0.15)
     reward = args.hold * env.step_dt * (final & upright & near).float()
     if args.quiet_finish:
-        reward *= stillness(robot.data.body_link_vel_w.torch[:T, finish_links, :3], args.radius)
+        reward *= stillness(link_linear_velocity(robot.data, slice(T), finish_links), args.radius)
     return reward
 
 
@@ -1935,6 +1935,7 @@ for k in range(1, args.iterations + 1):
             row["eval/settled"] = evaluation["settled"][leader].tolist()
             row["eval/lost_finish"] = evaluation["lost_finish"][leader].tolist()
             row["eval/held_speed_sum"] = evaluation["speed"][leader].tolist()
+            row["eval/held_speed_source"] = "com_projection"
         if args.drop_audit:
             row["eval/drop_milestones"] = drop_counts.tolist()
             if args.drop_probe:
@@ -2098,7 +2099,7 @@ if args.trace:
             rows["target"].append(data.joint_pos_target.torch[T:, moved].clone())
             rows["root"].append(data.root_link_pose_w.torch[T:, :7].clone())
             rows["body"].append(data.body_link_pose_w.torch[T:, :, :3].clone())
-            rows["body_vel"].append(data.body_link_vel_w.torch[T:, :, :3].clone())
+            rows["body_vel"].append(link_linear_velocity(data, slice(T, None), slice(None)))
             rows["effort"].append(robot.actuators.applied_effort.torch[T:, moved].clone())
             rows["done"].append((terminated | truncated)[T:].clone())
             rows["terms"].append(env.transition.termination_terms.torch[T:].clone())

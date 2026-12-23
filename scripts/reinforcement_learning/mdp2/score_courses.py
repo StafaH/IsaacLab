@@ -131,7 +131,8 @@ def score(path: Path, first: int, size: int):
             ):
                 raise ValueError(f"Inconsistent earlier holds in {path}")
             stable += f", held at any time {int(settled.sum())}, then failed {int(lost.sum())}"
-            if "eval/held_speed_sum" in row:
+            # Older logs can contain a cached speed from the opening control steps.
+            if row.get("eval/held_speed_source") == "com_projection":
                 stable += finish_speeds(row, indices, counts)
     print(
         f"{path.stem} {hits.sum()}/{2 * expected * size} ({rates.mean():.1%}),"

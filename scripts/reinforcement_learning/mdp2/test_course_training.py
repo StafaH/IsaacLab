@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 from course_matching import HeightMatching, clip_step
-from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, stillness
+from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, link_linear_velocity, stillness
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
 from make_course_walks import walk_window
@@ -173,6 +173,27 @@ def test_stillness_discounts_marching_even_with_a_stationary_pelvis():
     velocity[1, 1:, 0] = 0.3
     velocity[2, :, 1] = -0.3
     torch.testing.assert_close(stillness(velocity, 0.3), torch.tensor([1.0, 0.6, 0.5]))
+
+
+def test_link_speed_uses_current_com_state_and_rotates_offset_into_world():
+    com = torch.zeros(3, 2, 6)
+    pose = torch.zeros(3, 2, 7)
+    pose[..., 6] = 1
+    offset = torch.zeros(3, 2, 3)
+    data = SimpleNamespace(
+        body_com_vel_w=SimpleNamespace(torch=com),
+        body_link_pose_w=SimpleNamespace(torch=pose),
+        body_com_pos_b=SimpleNamespace(torch=offset),
+    )
+    # The local x offset points along world y after a quarter turn about z.
+    pose[2, 1, 5:7] = 0.5**0.5
+    offset[2, 1, 0] = 0.25
+    com[2, 1, 5] = 2
+    expected = torch.zeros(2, 1, 3)
+    expected[1, 0, 0] = 0.5
+    torch.testing.assert_close(link_linear_velocity(data, slice(1, None), [1]), expected)
+    com[2, 1, 0] = -0.5
+    assert link_linear_velocity(data, slice(None), slice(None)).abs().max() < 1e-6
 
 
 def test_finish_speeds_pool_held_episodes_and_exclude_earlier_motion():

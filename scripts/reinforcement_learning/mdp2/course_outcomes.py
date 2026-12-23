@@ -8,6 +8,20 @@
 import torch
 
 
+def link_linear_velocity(data, worlds: slice, links: list[int] | slice) -> torch.Tensor:
+    """Project current COM velocities to the link origins using their world orientations.
+
+    The outer MDP2 graph can replay without advancing the host timestamp for
+    Newton's derived body_link_vel_w buffer. Read the live state on every call.
+    """
+    from isaaclab.utils.math import quat_apply
+
+    com = data.body_com_vel_w.torch[worlds, links]
+    orientation = data.body_link_pose_w.torch[worlds, links, 3:7]
+    offset = quat_apply(orientation, data.body_com_pos_b.torch[worlds, links])
+    return com[..., :3] - torch.linalg.cross(com[..., 3:], offset)
+
+
 def completed_goal(goal_reward: torch.Tensor, flags: torch.Tensor, deadline_index: int, truncated: torch.Tensor):
     """Require an at-goal deadline with no concurrent termination or time limit."""
     return (goal_reward > 0) & flags[:, deadline_index] & (flags.count_nonzero(dim=1) == 1) & ~truncated
