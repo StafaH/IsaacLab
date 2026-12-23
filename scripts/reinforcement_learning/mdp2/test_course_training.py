@@ -41,7 +41,7 @@ from parkour_clips import Descent
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
 from score_landings import contrasts
 from score_practice import curriculum, descent_starts
-from score_soles import penetration
+from score_soles import finish_movement, penetration
 from score_study import (
     allocation_effects,
     check_method,
@@ -53,6 +53,21 @@ from score_study import (
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_finish_movement_excludes_approach_and_keeps_opposite_foot_speeds():
+    pose = np.zeros((31, 9))
+    t = np.arange(30) / 30
+    pose[0] = 100
+    pose[1:, 1] = 0.5 * t
+    pose[1:, 7] = -3 * t
+    feet = np.zeros((31, 2, 4, 3))
+    feet[1:, 0, :, 0] = t[:, None]
+    feet[1:, 1, :, 0] = -t[:, None]
+    result = finish_movement(pose, feet, 1 / 30)
+    assert result == pytest.approx(dict(pelvis_m_s=0.5, foot_m_s=1.0, joint_rad_s=1.5))
+    with pytest.raises(ValueError, match="at least 30"):
+        finish_movement(pose[2:], feet[2:], 1 / 30)
 
 
 def test_clip_only_shuffling_preserves_uniform_practice_and_excludes_reserved_tasks():

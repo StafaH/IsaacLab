@@ -8,6 +8,7 @@
 Pass the motion directory used for evaluation, the G1 USD and one or more COURSE_TRACE files.
 Reports geometry at 30 Hz before a reset. Faster impacts can be missed. The duration of a
 failed attempt can be much shorter than a successful one, so report exposure alongside flags.
+For stable finishes, measure movement within the 30 recorded states of the last second.
 """
 
 import argparse
@@ -41,6 +42,24 @@ def penetration(feet: np.ndarray, boxes: list[dict]):
     return deep.any(1), sustained.any(1)
 
 
+def finish_movement(pose: np.ndarray, feet: np.ndarray, dt: float):
+    """Estimate speed over 29 intervals inside the final hold, avoiding any post-reset frame.
+
+    Average the sphere positions within each foot before taking differences. Average the two
+    foot speeds after taking norms so opposite movements cannot cancel. The mean absolute
+    joint rate is a kinematic measure and does not estimate energy use.
+    """
+    if len(pose) < 30 or len(feet) != len(pose) or not np.isclose(dt, 1 / 30):
+        raise ValueError("Expected matching poses and soles for at least 30 frames at 30 Hz")
+    motion = np.diff(pose[-30:], axis=0) / dt
+    soles = np.diff(feet[-30:].mean(axis=2), axis=0) / dt
+    return {
+        "pelvis_m_s": float(np.linalg.norm(motion[:, :3], axis=1).mean()),
+        "foot_m_s": float(np.linalg.norm(soles, axis=-1).mean()),
+        "joint_rad_s": float(np.abs(motion[:, 7:]).mean()),
+    }
+
+
 def check_trace(path: Path, motions: Path, robot):
     """Reconstruct spheres from the recorded joint order and the original robot USD."""
     from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
@@ -61,12 +80,16 @@ def check_trace(path: Path, motions: Path, robot):
         pose = frames[: data["length"][i], i][:, columns]
         if not len(pose) or not np.isfinite(pose).all():
             raise ValueError(f"Invalid trace for {task} in {path}")
-        deep, sustained = penetration(foot_positions(robot, pose), boxes)
+        feet = foot_positions(robot, pose)
+        deep, sustained = penetration(feet, boxes)
+        if data["stable"][i] and not data["success"][i]:
+            raise ValueError(f"Held finish without success for {task} in {path}")
         rows.append(
             {
                 "task": str(task),
                 "rung": int(data["rung"][i]),
                 "finished": bool(data["success"][i]),
+                "held_movement": finish_movement(pose, feet, data["step_dt"]) if data["stable"][i] else None,
                 "frames": len(pose),
                 "deep_frames": int(deep.sum()),
                 "sustained_centers": int(sustained.sum()),
