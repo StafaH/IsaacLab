@@ -1186,6 +1186,8 @@ ends = zeros(TASKS, WMAX + 1, 3)
 if args.frozen:
     failure_terms = zeros(TASKS, RUNGS, WMAX + 1, len(terminations))
     evaluation["stable"] = zeros(A, TASKS, RUNGS)
+    evaluation["settled"] = zeros(A, TASKS, RUNGS)
+    evaluation["lost_finish"] = zeros(A, TASKS, RUNGS)
     final_target = root_pose[tasks[eval_task, 2], :3] + tile_origin[tasks[eval_task, 0]]
     finish_history = FinishHistory(final_target, steps(1.0), **cfg.task.quantities["at_goal"].params)
 if args.course_trace:
@@ -1535,6 +1537,11 @@ def rollout(obs):
         trial["success"].view(-1).index_add_(0, index, success[T:])
         trial["waypoints"].view(-1).index_add_(0, index, done[T:] * (reached[T:] + success[T:]))
         if args.frozen:
+            # A long total deadline can require waiting at the finish for more than a minute.
+            # Keep a first one-second hold and any subsequent failure separate from terminal success.
+            held = counted & finish_history.settled
+            evaluation["settled"].view(-1).index_add_(0, index, held.float())
+            evaluation["lost_finish"].view(-1).index_add_(0, index, (held & ~completed[T:]).float())
             stable = finish_history.finish(completed[T:], done[T:])
             evaluation["stable"].view(-1).index_add_(0, index, (counted & stable).float())
             if args.course_trace:
@@ -1789,6 +1796,8 @@ for k in range(1, args.iterations + 1):
             full_stats.zero_()
         if args.frozen:
             row["eval/stable_finishes"] = evaluation["stable"][leader].tolist()
+            row["eval/settled"] = evaluation["settled"][leader].tolist()
+            row["eval/lost_finish"] = evaluation["lost_finish"][leader].tolist()
         if args.drop_audit:
             row["eval/drop_milestones"] = drop_counts.tolist()
         if down_windows:

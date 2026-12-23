@@ -81,6 +81,19 @@ def score(path: Path, first: int, size: int):
         if (counts < 0).any() or (counts > hits).any():
             raise ValueError(f"Inconsistent one-second finishes in {path}")
         stable = f", held for the final second {int(counts.sum())}/{2 * expected * size}"
+        if "eval/settled" in row:
+            indices = [data["tasks"].index(t) for t in tasks]
+            settled = np.asarray(row["eval/settled"])[indices][:, [0, 4]]
+            lost = np.asarray(row["eval/lost_finish"])[indices][:, [0, 4]]
+            retained = settled - lost
+            if (
+                (lost < 0).any()
+                or (lost > expected - hits).any()
+                or (retained < counts).any()
+                or (retained > hits).any()
+            ):
+                raise ValueError(f"Inconsistent earlier holds in {path}")
+            stable += f", held at any time {int(settled.sum())}, then failed {int(lost.sum())}"
     print(
         f"{path.stem} {hits.sum()}/{2 * expected * size} ({rates.mean():.1%}),"
         f" nominal {rates[:, 0].mean():.1%}, perturbed {rates[:, 1].mean():.1%},"

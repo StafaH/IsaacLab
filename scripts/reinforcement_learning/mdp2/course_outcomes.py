@@ -22,6 +22,7 @@ class FinishHistory:
         self.height_tolerance = height_tolerance
         self.min_upright = min_upright
         self.duration = torch.zeros(len(goal), dtype=torch.long, device=goal.device)
+        self.settled = torch.zeros(len(goal), dtype=torch.bool, device=goal.device)
 
     def observe(self, pose: torch.Tensor, final_leg: torch.Tensor, radius: torch.Tensor):
         """Check the state before stepping, since the simulator resets terminal worlds immediately."""
@@ -29,11 +30,13 @@ class FinishHistory:
         upright = 1.0 - 2.0 * pose[:, 3:5].square().sum(dim=1)
         near = (delta[:, :2].square().sum(dim=1) < radius.square()) & (delta[:, 2].abs() < self.height_tolerance)
         self.duration.add_(1).masked_fill_(~(final_leg & near & (upright > self.min_upright)), 0)
+        self.settled.logical_or_(self.duration >= self.steps)
 
     def finish(self, success: torch.Tensor, done: torch.Tensor):
         """The terminal state itself must also meet the MDP's goal and safety conditions."""
         stable = success & (self.duration >= self.steps)
         self.duration.masked_fill_(done, 0)
+        self.settled.masked_fill_(done, False)
         return stable
 
 

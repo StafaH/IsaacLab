@@ -59,6 +59,21 @@ def test_continuous_finish_cannot_span_an_excursion_or_a_reset():
     assert history.finish(all_worlds, all_worlds).tolist() == [True, False, False, False]
 
 
+def test_a_previous_hold_can_be_lost_before_the_deadline():
+    history = FinishHistory(torch.zeros(2, 3), steps=2, height_tolerance=0.15, min_upright=0.9)
+    pose = torch.zeros(2, 7)
+    pose[:, 6] = 1
+    radius = torch.full((2,), 0.3)
+    both = torch.ones(2, dtype=torch.bool)
+    history.observe(pose, both, radius)
+    history.observe(pose, both, radius)
+    pose[0, 0] = 1.0
+    history.observe(pose, both, radius)
+    assert history.settled.tolist() == [True, True]
+    assert not history.finish(~both, torch.tensor([True, False])).any()
+    assert history.settled.tolist() == [False, True]
+
+
 def test_drop_support_requires_load_on_the_lower_foot_beyond_the_edge():
     # Approach along -y. The left ankle has passed the edge and the right foot still supports the robot on top.
     history = DropHistory(torch.tensor([[1.0, 3.0]]), torch.tensor([[0.0, -1.0]]), torch.tensor([0.1]))
