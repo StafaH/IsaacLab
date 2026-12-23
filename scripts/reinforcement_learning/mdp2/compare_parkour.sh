@@ -59,7 +59,7 @@ for seed in "$@"; do
     for method in "${methods[@]}"; do prefixes+=("$out/${method}_s$seed"); done
     uv run --no-sync python "$scripts/score_courses.py" --dev "${prefixes[@]/%/.dev.json}"
     if [[ ${DESCENT_STUDY:-0} == 1 ]]; then
-        uv run --no-sync python "$scripts/score_courses.py" --drops "${prefixes[@]/%/.drops.json}"
+        uv run --no-sync python "$scripts/score_courses.py" --descent_study "${prefixes[@]/%/.drops.json}"
     fi
     if [[ ${MIXED:-0} == 1 ]]; then
         uv run --no-sync python "$scripts/score_courses.py" --mixed "${prefixes[@]/%/.mixed.json}"

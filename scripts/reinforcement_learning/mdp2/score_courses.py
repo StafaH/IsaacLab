@@ -69,6 +69,7 @@ def score_drops(path: Path):
     expected, remainder = divmod(args["eval_envs"], 2 * len(data["tasks"]))
     if remainder or not expected:
         raise ValueError(f"Unbalanced evaluation in {path}")
+    by_height = []
     for first, height in ((8500, 45), (8600, 58)):
         results = []
         failures = []
@@ -80,7 +81,7 @@ def score_drops(path: Path):
                 raise ValueError(f"Incomplete or trained layout {number} in {path}")
             ends = np.asarray(data["ends"][i], dtype=int)
             floor, top = np.rint(np.array(row["eval/tasks"][i][:2]) * expected).astype(int)
-            # Only the floor starters can fail before the box. Success requires holding through the deadline.
+            # Only floor starters can fail before the box. Success requires being at the goal at the deadline.
             ascended = expected - ends[0, 1:].sum()
             if ends.sum() != 2 * expected or ends[:, 0].sum() != floor + top or not 0 <= floor <= ascended:
                 raise ValueError(f"Inconsistent leg totals on layout {number} in {path}")
@@ -105,6 +106,7 @@ def score_drops(path: Path):
                     raise ValueError(f"Inconsistent descent failure counts on layout {number} in {path}")
                 failures.append(flags)
             results.append((ascended, floor, top))
+        by_height.append(np.asarray(results) / expected)
         ascended, floor, top = np.sum(results, axis=0)
         total = expected * len(results)
         print(
@@ -125,6 +127,59 @@ def score_drops(path: Path):
             for name, counts, starts in zip(("after climb", "standing"), np.sum(failures, axis=0), (ascended, total)):
                 flags = " ".join(f"{key}={n}" for key, n in zip(data["terms"], counts) if n)
                 print(f"  {name}, {starts} attempts, failure flags (can overlap) {flags or 'none'}")
+    return args, np.stack(by_height)
+
+
+def descent_effects(cells):
+    """Return the two marginal effects and their interaction for each paired layout and outcome."""
+    original, even, forward, both = cells
+    return {
+        "forward clips": 0.5 * ((forward - original) + (both - even)),
+        "uniform resets": 0.5 * ((even - original) + (both - forward)),
+        "interaction": (both - forward) - (even - original),
+    }
+
+
+def score_descent_study(paths: list[Path]):
+    """Pair a single training seed across the four combinations of clips and tracking resets."""
+    cells = {}
+    settings = None
+    for path in paths:
+        if not path.name.endswith(".drops.json"):
+            raise ValueError(f"Expected a .drops.json report, got {path}")
+        training = json.loads(path.with_name(path.name.removesuffix(".drops.json") + ".json").read_text())
+        config = training["args"].copy()
+        audit, results = score_drops(path)
+        if not config["save"] or Path(config.pop("save")).name != Path(audit.pop("load")).name:
+            raise ValueError(f"Unmatched training and evaluation checkpoints in {path}")
+        if training["history"][-1]["iteration"] != config["iterations"]:
+            raise ValueError(f"Incomplete training in {path}")
+        if any(config.get(key) for key in ("load", "teacher", "teacher_log", "distill", "replay_allocation")):
+            raise ValueError(f"Expected a from-scratch policy in {path}")
+        cell = (config.pop("down_clips"), config.pop("uniform_down_starts"))
+        if cell in cells:
+            raise ValueError(f"Repeated descent condition {cell}")
+        cells[cell] = results
+        config.pop("out")
+        audit.pop("out")
+        if settings is not None and settings != (config, audit):
+            raise ValueError(f"Unmatched training or evaluation settings in {path}")
+        settings = config, audit
+    keys = [(clips, reset) for clips in ("0,5", "15,24") for reset in (False, True)]
+    if set(cells) != set(keys):
+        raise ValueError("Expected original and forward clips, each with adaptive and uniform resets")
+    indices = np.random.default_rng(7).integers(24, size=(10000, 24))
+    print("Paired changes in percentage points. Intervals resample layouts for this seed only.")
+    # Arrival itself depends on the policy. Compare floor starts unconditionally and isolate
+    # descent with the separately randomized standing starts, keeping the two heights paired.
+    for effect, change in descent_effects([cells[key] for key in keys]).items():
+        for label, rates in zip(("45 cm", "58 cm", "pooled"), (*change, change.mean(0))):
+            lower, upper = np.quantile(100 * rates[indices].mean(1), [0.025, 0.975], axis=0)
+            for i, name in enumerate(("reached top", "finished from floor", "finished from top")):
+                print(
+                    f"  {effect}, {label}, {name} {100 * rates[:, i].mean():+.1f}"
+                    f" (95% interval {lower[i]:+.1f} to {upper[i]:+.1f})"
+                )
 
 
 if __name__ == "__main__":
@@ -138,7 +193,11 @@ if __name__ == "__main__":
     split.add_argument("--dev", action="store_true", help="Use the one-stage development split")
     split.add_argument("--mixed", action="store_true", help="Use continuous crossings followed by a tower")
     split.add_argument("--drops", action="store_true", help="Matched single-box heights and starts")
+    split.add_argument("--descent_study", action="store_true", help="Four paired drop reports with training logs")
     options = parser.parse_args()
+    if options.descent_study:
+        score_descent_study(options.reports)
+        raise SystemExit(0)
     if options.drops:
         for report in options.reports:
             score_drops(report)
