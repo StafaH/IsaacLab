@@ -63,6 +63,8 @@ def training_settings(path: Path, seed: int):
         raise ValueError(f"Expected training seed {seed} with the terrain curriculum in {path}")
     if config.pop("drop_probe", None) is not None:
         raise ValueError(f"Unexpected drop probe during training in {path}")
+    if config.pop("contact_regions", False):
+        raise ValueError(f"Unexpected contact diagnostic during training in {path}")
     if any(config.get(key) for key in ("teacher", "teacher_log", "load", "distill", "replay_allocation")):
         raise ValueError(f"Expected a random initial policy in {path}")
     if Path(config["save"]).stem != path.stem or run["history"][-1]["iteration"] != config["iterations"]:
@@ -146,6 +148,8 @@ def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range):
     # The standard evaluation never intervenes on the initial state, controller or reward.
     if config.pop("drop_probe", None) is not None:
         raise ValueError(f"Unexpected drop probe during evaluation in {path}")
+    if config.pop("contact_regions", False):
+        raise ValueError(f"Use standard evaluations for the main comparison in {path}")
     if config.pop("quiet_finish", False) or config.pop("vary_walk_distance", False):
         raise ValueError(f"Unexpected training condition during evaluation in {path}")
     return np.asarray(rows), {k: v for k, v in config.items() if k not in ("load", "out", "course_trace")}

@@ -23,6 +23,7 @@ import math
 import os
 import re
 import time
+from dataclasses import replace
 
 import gymnasium as gym
 import numpy as np
@@ -47,7 +48,7 @@ from isaaclab_tasks.mdp2.parkour.config.g1.g1_env_cfg import (
     g1_task,
     g1_terrain,
 )
-from isaaclab_tasks.mdp2.parkour.parkour_env_cfg import UNSAFE
+from isaaclab_tasks.mdp2.parkour.parkour_env_cfg import UNSAFE, contact_forces
 from isaaclab_tasks.utils import load_cfg_from_registry
 from isaaclab_tasks.utils.hydra import resolve_presets
 
@@ -301,6 +302,7 @@ parser.add_argument("--save", default=None, help="Path of a file for the final p
 parser.add_argument("--snapshot_interval", type=int, default=0, help="Also save numbered policies every N updates")
 parser.add_argument("--load", default=None, help="Path of a policy to start from")
 parser.add_argument("--frozen", action="store_true", help="Evaluate the loaded policy without training it")
+parser.add_argument("--contact_regions", action="store_true", help="Separate unsafe contact flags by body region")
 parser.add_argument(
     "--drop_audit", action="store_true", help="Record ankle crossings and lower support on one-box drops"
 )
@@ -328,6 +330,8 @@ parser.add_argument(
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
+if args.contact_regions and not (args.frozen and args.first_episode):
+    parser.error("Contact diagnostics require a frozen first-episode evaluation")
 if args.course_trace and not (args.frozen and args.first_episode):
     parser.error("Course traces require a frozen first-episode evaluation")
 if args.drop_audit and not (args.frozen and args.first_episode and args.ladder == "0,1"):
@@ -407,6 +411,21 @@ cfg.task.rewards["body_pos"].params["scale"] = args.body_scale
 cfg.task.terminations["foot_impact"].params["threshold"] = args.impact_limit
 for name in ("unsafe_contact", "foot_impact"):
     cfg.task.terminations[name].params["grace"] = args.contact_grace
+if args.contact_regions:
+    # Reuse the exact threshold, sensor history and grace period before automatic reset.
+    # Every additional flag must be a subset of the original unsafe-contact termination.
+    regions = {
+        "unsafe_trunk": "pelvis|torso_link|waist_.*",
+        "unsafe_hip": ".*_hip_.*",
+        "unsafe_knee": ".*_knee_link",
+        "unsafe_shoulder": ".*_shoulder_.*",
+    }
+    if "|".join(regions.values()) != UNSAFE:
+        raise ValueError("The contact diagnostic must cover exactly the unsafe links")
+    unsafe_term = cfg.task.terminations["unsafe_contact"]
+    for name, bodies in regions.items():
+        inputs = dict(unsafe_term.inputs, body_ids=contact_forces.bodies(bodies))
+        cfg.task.terminations[name] = replace(unsafe_term, inputs=inputs)
 # The stiffer gains of the flat tracking task, to compare with those derived from the inertia of the motors.
 STIFF = {".*_hip_.*": 100.0, ".*_knee_joint": 150.0, ".*_ankle_.*": 40.0, "waist_.*": 150.0, ".*_shoulder_.*": 40.0,
          ".*_elbow_joint": 40.0, ".*_wrist_.*": 20.0, ".*_hand_.*": 20.0}  # fmt: skip
@@ -1224,6 +1243,11 @@ opening = torch.ones(N, dtype=torch.bool, device=DEVICE)
 ends = zeros(TASKS, WMAX + 1, 3)
 if args.frozen:
     failure_terms = zeros(TASKS, RUNGS, WMAX + 1, len(terminations))
+    if args.contact_regions:
+        unsafe_index = terminations.index("unsafe_contact")
+        region_indices = torch.tensor([terminations.index(name) for name in regions], device=DEVICE)
+        mismatches = zeros(1)
+        after_hold_terms = torch.zeros_like(failure_terms)
     evaluation["stable"] = zeros(A, TASKS, RUNGS)
     evaluation["settled"] = zeros(A, TASKS, RUNGS)
     evaluation["lost_finish"] = zeros(A, TASKS, RUNGS)
@@ -1393,6 +1417,17 @@ def hold_reward(final, delta, upright):
     if args.quiet_finish:
         reward *= stillness(robot.data.body_link_vel_w.torch[:T, finish_links, :3], args.radius)
     return reward
+
+
+def record_failures(segment, failure, held, end_flags):
+    """Count overlapping termination flags by course, start rung and leg before automatic reset."""
+    slot = (eval_task * RUNGS + rung) * (WMAX + 1) + segment
+    flags = end_flags[T:].float() * failure[:, None]
+    failure_terms.view(-1, len(terminations)).index_add_(0, slot, flags)
+    if args.contact_regions:
+        regional = end_flags[:, region_indices].any(dim=1)
+        mismatches.add_((regional != end_flags[:, unsafe_index]).sum())
+        after_hold_terms.view(-1, len(terminations)).index_add_(0, slot, flags * held[:, None])
 
 
 def rollout(obs):
@@ -1627,12 +1662,7 @@ def rollout(obs):
             cause = torch.where(success[T:] > 0, 0, torch.where(timeout, 1, 2))
             index = ((eval_task * (WMAX + 1) + segment) * 3 + cause)[ended]
             ends.view(-1).index_add_(0, index, torch.ones_like(index, dtype=ends.dtype))
-            # Keep the start rung separate so a landing after a real climb can be compared with a standing reset.
-            # Multiple limits can fire on one step. These flags are not mutually exclusive causes.
-            failure = ended & (success[T:] == 0)
-            slot = (eval_task * RUNGS + rung) * (WMAX + 1) + segment
-            flags = end_flags[T:].float() * failure[:, None]
-            failure_terms.view(-1, len(terminations)).index_add_(0, slot, flags)
+            record_failures(segment, ended & ~completed[T:], held, end_flags)
         if args.starts == "frontier":
             passed = (reached[:T] + success[:T]) > 0
             start_counts[0].index_add_(0, initial_slot, done[:T].float())
@@ -1872,6 +1902,10 @@ for k in range(1, args.iterations + 1):
                     row["clip/step_heights"] = matching.clips.tolist()
             full_stats.zero_()
         if args.frozen:
+            if args.contact_regions:
+                if mismatches.item():
+                    raise RuntimeError("Contact region flags disagree with the original termination")
+                row["eval/after_hold_terms"] = after_hold_terms.tolist()
             row["eval/stable_finishes"] = evaluation["stable"][leader].tolist()
             row["eval/settled"] = evaluation["settled"][leader].tolist()
             row["eval/lost_finish"] = evaluation["lost_finish"][leader].tolist()

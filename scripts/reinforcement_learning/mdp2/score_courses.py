@@ -51,6 +51,30 @@ def describe_mixed(data, indices, hits, starts):
                 raise ValueError(f"Invalid failure counts for {label}")
             terms = " ".join(f"{key}={n}" for key, n in zip(data["terms"], counts, strict=True) if n)
             print(f"  {label}, failure flags (can overlap) {terms or 'none'}")
+        if data["args"].get("contact_regions"):
+            row = data["history"][0]
+            after_hold = np.asarray(row["eval/after_hold_terms"], dtype=int)[indices].sum((0, 1))
+            early, late = contact_regions(data["terms"], flags, after_hold)
+            if after_hold[:6].any() or (after_hold.sum(0) > np.asarray(row["eval/lost_finish"])[indices].sum()).any():
+                raise ValueError("Invalid contact events after a final hold")
+            for label, group in (("before a one-second hold", early), ("after a one-second hold", late)):
+                print(f"  tower {label}, unsafe contacts by region (can overlap) {group}")
+
+
+def contact_regions(terms: list[str], flags: np.ndarray, after_hold: np.ndarray):
+    """Separate terminal contacts during the tower from losses following a sustained goal arrival."""
+    if flags.shape != after_hold.shape or (after_hold < 0).any() or (after_hold > flags).any():
+        raise ValueError("Invalid contact counts after a hold")
+    names = ["unsafe_trunk", "unsafe_hip", "unsafe_knee", "unsafe_shoulder"]
+    regions = [terms.index(name) for name in names]
+    results = []
+    for subset in (flags - after_hold, after_hold):
+        total = subset[:, terms.index("unsafe_contact")]
+        parts = subset[:, regions]
+        if (parts.max(1) > total).any() or (parts.sum(1) < total).any():
+            raise ValueError("Regional flags disagree with unsafe contacts")
+        results.append(dict(zip(names, parts[6:].sum(0).tolist(), strict=True)))
+    return results
 
 
 def finish_speeds(row, indices, counts):

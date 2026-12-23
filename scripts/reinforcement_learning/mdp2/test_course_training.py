@@ -18,7 +18,7 @@ from course_matching import HeightMatching, clip_step
 from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, stillness
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
-from score_courses import finish_speeds, mixed_losses, score_arrival_pair, score_drops
+from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
 from score_study import check_method, verify_matching
 from torch.nn import functional as F
 
@@ -51,6 +51,22 @@ def test_walk_practice_shortens_only_eligible_segments_and_keeps_target_outside_
     torch.testing.assert_close(actual[1], torch.tensor([0.0, -1.089, 0.0]))
     torch.testing.assert_close(actual[2:], offset[2:])
     assert ((segment[:2] - actual[:2, :2]).norm(dim=-1) > 0.4).all()
+
+
+def test_tower_contact_regions_allow_overlap_and_exclude_crossings():
+    names = ["unsafe_contact", "unsafe_trunk", "unsafe_hip", "unsafe_knee", "unsafe_shoulder"]
+    flags = np.zeros((9, 5), int)
+    flags[1] = [3, 0, 0, 3, 0]
+    flags[6] = [2, 0, 1, 2, 0]
+    flags[-1] = [1, 1, 0, 0, 0]
+    after = np.zeros_like(flags)
+    after[-1] = flags[-1]
+    early, late = contact_regions(names, flags, after)
+    assert early == {"unsafe_trunk": 0, "unsafe_hip": 1, "unsafe_knee": 2, "unsafe_shoulder": 0}
+    assert late["unsafe_trunk"] == sum(late.values()) == 1
+    flags[6, 0] = 4
+    with pytest.raises(ValueError, match="Regional flags"):
+        contact_regions(names, flags, after)
 
 
 def test_combined_course_losses_count_only_attempts_reaching_each_leg():
