@@ -39,7 +39,7 @@ from hybrid_ppo import HybridPPO
 from make_course_walks import walk_window
 from parkour_clips import Descent
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
-from score_landings import contrasts
+from score_landings import approach, contrasts
 from score_practice import curriculum, descent_starts
 from score_soles import finish_movement, penetration
 from score_study import (
@@ -91,6 +91,20 @@ def test_clip_effect_interaction_preserves_seed_and_layout_pairing():
     values["deficit_clips"] = np.array([[0.2, 0], [0, 0]])
     values["deficit"] = np.array([[0.5, 0.5], [0.5, 0.8]])
     np.testing.assert_allclose(dict(allocation_effects(values))["interaction"], [[-0.2, 0], [0, 0.3]])
+
+
+def test_drop_approach_uses_rotated_far_face_and_counts_early_overshoot_only():
+    box = dict(centre=[0, 2, 0], size=[1, 2, 1], yaw=np.pi / 2)
+    xy = np.zeros((61, 2))
+    xy[:4, 1] = [2.25, 2.35, 2.45, 2.55]
+    xy[4:, 1] = 3.02
+    xy[60, 1] = 3.5
+    speed, crossed = approach(xy, box, 0.52, 0.3)
+    assert speed == pytest.approx(3.0) and not crossed
+    xy[59, 1] = 3.5
+    assert approach(xy, box, 0.52, 0.3)[1]
+    speed, crossed = approach(xy[:3], box, 0.52, 0.3)
+    assert np.isnan(speed) and not crossed
 
 
 def test_landing_contrasts_use_paired_differences_before_averaging():

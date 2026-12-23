@@ -11,11 +11,13 @@ For each policy save REPLICATION=drops reports as METHOD_sSEED.d90.json (unmodif
 .d52.json (DROP_DISTANCE=0.52) and .d11.json (DROP_DISTANCE=0.11).
 Pass --near to include .mixed_near.json reports on the same layouts at 52 cm.
 Pass --confirmation for only the reserved courses, including .mixed_near_test.json with --near.
+For development, --motions points to paired_drops/motions for optional 52 cm trajectory diagnostics.
 """
 
 import argparse
 import contextlib
 import io
+import json
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +25,63 @@ from score_courses import score_drops
 from score_study import collect, crossed_interval
 
 METHODS = ["deficit", "deficit_practice", "deficit_goal"]
+
+
+def approach(xy: np.ndarray, box: dict, distance: float, radius: float):
+    """Return forward speed at the first pelvis crossing and any overshoot in the first two seconds.
+
+    Input is a single standing-start trajectory sampled at 30 Hz and cut at its terminal step.
+    A missing crossing has no speed. Early failures are still counted in the overshoot denominator.
+    """
+    forward = np.array([np.cos(box["yaw"]), np.sin(box["yaw"])])
+    path = (xy - box["centre"][:2]) @ forward - box["size"][0] / 2
+    if not len(path) or path[0] >= 0 or not np.isfinite(path).all():
+        raise ValueError("Expected a finite approach starting behind the far face")
+    crossed = np.flatnonzero(path >= 0)
+    speed = np.nan
+    if len(crossed) and crossed[0] >= 3:
+        i = crossed[0]
+        speed = (path[i] - path[i - 3]) / 0.1
+    return speed, bool((path[:60] > distance + radius).any())
+
+
+def read_approach(path: Path, motions: Path):
+    """Read just the first top reset on each 58 cm drop."""
+    config = json.loads(path.with_suffix(".json").read_text())["args"]
+    if not config["drop_audit"] or not config["frozen"] or config["drop_distance"] != 0.52 or config["radius"] != 0.3:
+        raise ValueError(f"Expected frozen 52 cm drop tests in {path}")
+    with np.load(path) as trace:
+        if not np.isclose(trace["step_dt"], 1 / 30):
+            raise ValueError(f"Expected 30 Hz poses in {path}")
+        tasks = trace["task_names"][trace["eval_task"]]
+        frames = trace["frames"]
+        rows = []
+        for layout in range(8600, 8624):
+            slab, box = json.loads((motions / f"climb_{layout}_z0.8.json").read_text())["boxes"]
+            if not np.isclose(box["size"][2] - slab["size"][2], 0.58):
+                raise ValueError(f"Incorrect drop height on layout {layout}")
+            (i,) = np.flatnonzero((tasks == f"climb_{layout} z0.8 course") & (trace["rung"] == 1))
+            xy = frames[: trace["length"][i], i, :2]
+            rows.append(approach(xy, box, config["drop_distance"], config["radius"]))
+    return np.asarray(rows)
+
+
+def report_approach(probes: Path, motions: Path, seeds: list[int]):
+    """Match the layouts before measuring speed, keeping all starts in each overshoot count."""
+    for seed in seeds:
+        for method in METHODS:
+            tag = f"{method}_s{seed}"
+            paths = [probes / group / f"{tag}.d52.npz" for group in ("fixed", "varied")]
+            if not any(path.exists() for path in paths):
+                print(f"{tag} no paired trajectory recording")
+                continue
+            a, b = [read_approach(path, motions) for path in paths]
+            usable = np.isfinite(a[:, 0]) & np.isfinite(b[:, 0])
+            speeds = [np.median(rows[usable, 0]) if usable.any() else np.nan for rows in (a, b)]
+            print(
+                f"{tag} forward speed at the edge on {usable.sum()} shared crossings, median speed in m/s"
+                f" {speeds[0]:.2f} to {speeds[1]:.2f}, overshoot {a[:, 1].sum():.0f}/24 to {b[:, 1].sum():.0f}/24"
+            )
 
 
 def contrasts(before: np.ndarray, after: np.ndarray):
@@ -117,5 +176,10 @@ if __name__ == "__main__":
     parser.add_argument("--seeds", nargs="+", type=int, required=True)
     parser.add_argument("--near", action="store_true")
     parser.add_argument("--confirmation", action="store_true")
+    parser.add_argument("--motions", type=Path)
     args = parser.parse_args()
+    if args.motions and args.confirmation:
+        parser.error("Drop traces are development diagnostics only")
     compare(args.fixed, args.varied, args.probes, args.seeds, confirmation=args.confirmation, near=args.near)
+    if args.motions:
+        report_approach(args.probes, args.motions, args.seeds)
