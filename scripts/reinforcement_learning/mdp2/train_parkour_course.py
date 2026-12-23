@@ -41,7 +41,14 @@ from course_outcomes import (
     set_drop_targets,
     stillness,
 )
-from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
+from course_transfer import (
+    CourseLadder,
+    CourseTransfer,
+    shuffle_allocation,
+    tournament,
+    vary_landings,
+    vary_walk_distance,
+)
 from hybrid_ppo import HybridPPO
 from isaaclab_experimental import mdp2
 from parkour_clips import standing_windows
@@ -129,6 +136,7 @@ parser.add_argument("--course_offsets", default="", help="Route ID offsets from 
 parser.add_argument(
     "--vary_walk_distance", action="store_true", help="Vary the first walking distance of flat practice episodes"
 )
+parser.add_argument("--vary_landings", action="store_true", help="Vary how far the landing targets lie beyond each box")
 parser.add_argument("--smooth", type=float, default=0.5, help="Weight of the last trial in the success of a task")
 parser.add_argument("--gate", action="store_true", help="Give a kind of world to a task only when it can teach it")
 parser.add_argument(
@@ -384,6 +392,8 @@ if args.finish_clock and not (
     parser.error("The finish clock requires segment deadlines, a training ladder, progress and hold rewards")
 if args.vary_walk_distance and not (args.full_courses and args.course_offsets):
     parser.error("Varying walking distances requires a course ladder starting on flat terrain")
+if args.vary_landings and (not args.course_offsets or args.frozen):
+    parser.error("Varying landing distances requires a training ladder starting on flat terrain")
 if (args.allocation_role != "both" or args.shuffle_allocation) and (
     not args.full_courses or args.allocation == "uniform"
 ):
@@ -821,6 +831,9 @@ if args.full_courses:
         if not seen[stages].all() or stages.unique().numel() != stages.numel():
             parser.error("The terrain curriculum needs disjoint training courses at every level")
         terrain_ladder = CourseLadder(stages.repeat(1, full_count // len(ids)), is_tower, kind_seen)
+        if args.vary_landings:
+            lines = stages[1:, ~is_tower[stages[-1]]]
+            vary_landings(root_pose, tasks[lines, 1], stride[lines], WAYPOINTS[lines], args.radius)
         if args.allocation == "height":
             if args.fixed_walk and not (walking & kind_seen[1]).any():
                 parser.error("The static control requires walking references")

@@ -27,7 +27,14 @@ from course_outcomes import (
     set_drop_targets,
     stillness,
 )
-from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
+from course_transfer import (
+    CourseLadder,
+    CourseTransfer,
+    shuffle_allocation,
+    tournament,
+    vary_landings,
+    vary_walk_distance,
+)
 from hybrid_ppo import HybridPPO
 from make_course_walks import walk_window
 from parkour_clips import Descent
@@ -38,6 +45,24 @@ from score_study import check_method, hold_rates, verify_clip_failures, verify_m
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_landing_variation_rotates_across_levels_and_layouts_and_preserves_other_poses():
+    poses = torch.zeros(5, 11, 5, 7)
+    poses[:, :, :, 1] = torch.arange(11)[:, None] * 1.5
+    poses[:, :, :, 2:] = torch.arange(5)
+    before = poses.clone()
+    first = torch.tensor([[2, 57], [112, 167]])
+    vary_landings(poses.view(-1, 7), first, torch.full_like(first, 5), torch.full_like(first, 10), 0.3)
+    # Four lines directed along positive Y. The fifth is reserved for evaluation.
+    expected = torch.linspace(0.3, 0.9, 5)
+    for line, roll in enumerate((0, 1, 1, 2)):
+        beyond = poses[line, 2::2, :, 1] - before[line, 1::2, :, 1] - 0.6
+        torch.testing.assert_close(beyond, expected.roll(-roll)[:, None].expand(-1, 5))
+    torch.testing.assert_close(poses[4], before[4])
+    torch.testing.assert_close(poses[:, 0], before[:, 0])
+    torch.testing.assert_close(poses[:, 1::2], before[:, 1::2])
+    torch.testing.assert_close(poses[..., [0, 2, 3, 4, 5, 6]], before[..., [0, 2, 3, 4, 5, 6]])
 
 
 def test_clip_weights_use_only_prior_completed_goal_episodes_on_training_references():

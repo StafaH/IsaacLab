@@ -10,6 +10,32 @@ import torch
 from torch.nn import functional as F
 
 
+def vary_landings(poses: torch.Tensor, first: torch.Tensor, stride: torch.Tensor, legs: torch.Tensor, radius: float):
+    """Spread the five landing commands on each training line between one goal radius and 90 cm.
+
+    Rows index non-flat levels and columns index layouts. Rotate the five distances
+    with level and layout so the short stops occur at different crossings. The
+    generator repeats each waypoint five times. Shift all copies together so a
+    practice reset at a landing and a command on arrival agree about its position.
+    """
+    if not 0 < radius < 0.9 or first.ndim != 2 or not first.numel() or not ((stride == 5) & (legs == 10)).all():
+        raise ValueError("Expected five-box training lines with five frames per waypoint and radius below 90 cm")
+    levels, layouts = first.shape
+    level = torch.arange(levels, device=poses.device)[:, None, None]
+    layout = torch.arange(layouts, device=poses.device)[None, :, None]
+    crossing = torch.arange(5, device=poses.device)
+    landing = first[..., None] + stride[..., None] * (2 * crossing + 2)
+    top = landing - stride[..., None]
+    forward = poses[landing, :2] - poses[top, :2]
+    if (forward.norm(dim=-1) <= 0.9).any():
+        raise ValueError("Each top waypoint must be behind the far edge")
+    rank = (level + layout + crossing) % 5
+    distance = torch.linspace(radius, 0.9, 5, device=poses.device)[rank]
+    shift = (distance - 0.9)[..., None] * F.normalize(forward, dim=-1)
+    copies = landing[..., None] + torch.arange(-2, 3, device=poses.device)
+    poses[copies, :2] += shift[..., None, :]
+
+
 def vary_walk_distance(
     offset: torch.Tensor, eligible: torch.Tensor, segment: torch.Tensor, fraction: torch.Tensor, radius: float
 ) -> torch.Tensor:
