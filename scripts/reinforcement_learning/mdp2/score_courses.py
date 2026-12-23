@@ -65,6 +65,7 @@ def score_drops(path: Path):
         raise ValueError(f"Unbalanced evaluation in {path}")
     for first, height in ((8500, 45), (8600, 58)):
         results = []
+        failures = []
         for number in range(first, first + 24):
             i = data["tasks"].index(f"climb_{number} z0.8 course")
             if data["seen"][i] or row["eval/episodes"][i] != [expected, expected, 0, 0, 0]:
@@ -75,6 +76,12 @@ def score_drops(path: Path):
             ascended = expected - ends[0, 1:].sum()
             if ends.sum() != 2 * expected or ends[:, 0].sum() != floor + top or not 0 <= floor <= ascended:
                 raise ValueError(f"Inconsistent leg totals on layout {number} in {path}")
+            if "failure_terms" in data:
+                # Rung zero climbed here, rung one started here. Segment one is the descent in both cases.
+                flags = np.asarray(data["failure_terms"][i], dtype=int)[:2, 1]
+                if (flags < 0).any() or (flags > np.array([[ascended - floor], [expected - top]])).any():
+                    raise ValueError(f"Inconsistent descent failure counts on layout {number} in {path}")
+                failures.append(flags)
             results.append((ascended, floor, top))
         ascended, floor, top = np.sum(results, axis=0)
         total = expected * len(results)
@@ -82,6 +89,10 @@ def score_drops(path: Path):
             f"{path.stem} {height} cm: reached top {ascended}/{total}, finished from floor {floor}/{total},"
             f" finished after arrival {floor}/{ascended}, finished from standing on top {top}/{total}"
         )
+        if failures:
+            for name, counts, starts in zip(("after climb", "standing"), np.sum(failures, axis=0), (ascended, total)):
+                flags = " ".join(f"{key}={n}" for key, n in zip(data["terms"], counts) if n)
+                print(f"  {name}, {starts} attempts, failure flags (can overlap) {flags or 'none'}")
 
 
 if __name__ == "__main__":

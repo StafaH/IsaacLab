@@ -32,8 +32,18 @@ fi
 seed=$3
 prefix=$out/${method}_s$seed
 share=0.25
+clips=0,5,22,23
+down=0,5
 case "$method" in
     uniform|transfer|progress|deficit) opts=(--allocation "$method") ;;
+    transfer_original|transfer_even|transfer_forward|transfer_forward_even)
+        # Same six task slots, terrain origins, and ascent references in every cell.
+        # Only the two descent references and the reset distribution for their trackers vary.
+        clips=0,14,5,21,22,23
+        opts=(--allocation transfer)
+        if [[ $method == *forward* ]]; then down=14,21; fi
+        if [[ $method == *_even ]]; then opts+=(--uniform_down_starts); fi
+        ;;
     *_clips|*_practice) opts=(--allocation "${method%_*}" --allocation_role "${method##*_}") ;;
     *_shuffled) opts=(--allocation "${method%_*}" --shuffle_allocation) ;;
     *_goal) share=0; opts=(--allocation "${method%_*}") ;;
@@ -45,7 +55,7 @@ eval_worlds=$(( (6 + ${#routes[@]}) * 8 ))
 uv run --no-sync python "$scripts/train_parkour_course.py" \
     --gains stiff --residual_rad 0.5 --ema 0.5 --damping 0.1 --hidden 512 256 128 --actor full --root_height world \
     --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --hard 1 --impact_limit 1500 --contact_grace 10 \
-    --clips 0,5,22,23 --levels 0.8 --goals up,down --down_clips 0,5 --down_start top \
+    --clips "$clips" --levels 0.8 --goals up,down --up_clips 0,5,22,23 --down_clips "$down" --down_start top \
     --courses "$courses" --holdout_clips "$dev" --full_courses "$full" --course_offsets "${offsets}0" --share "$share" \
     --segment 12 --deadline segment --action_rate 0.1 --power 0.3 --starts frontier --transition_weight 3 \
     --failed 0.75 --progress 5 --foot_clearance 12 --upright 3 --hold 6 --landing 4 --recovery_steps 10 \

@@ -14,8 +14,14 @@ if [[ $# == 0 ]]; then set -- 180; fi
 scripts=$(dirname "$0")
 out=$root/scratch
 if [[ ! -d $out/motions ]]; then bash "$scripts/unified_parkour.sh" "$root" prepare; fi
+methods=(uniform deficit progress transfer)
+# DESCENT_STUDY=1 crosses the choice of downward references with the sampling of tracking starts.
+if [[ ${DESCENT_STUDY:-0} == 1 ]]; then
+    methods=(transfer_original transfer_even transfer_forward transfer_forward_even)
+    if [[ ! -d $root/paired_drops/motions ]]; then REPLICATION=drops bash "$scripts/audit_courses.sh" "$root" prepare; fi
+fi
 for seed in "$@"; do
-    for method in uniform deficit progress transfer; do
+    for method in "${methods[@]}"; do
         if [[ -e ${out}/${method}_s${seed}.log ]]; then
             echo "Run already exists for $method seed $seed" >&2
             exit 1
@@ -30,6 +36,9 @@ run_method() {
     for seed in "$@"; do
         prefix=$out/${method}_s$seed
         bash "$scripts/unified_parkour.sh" "$root" "$method" "$seed" >"$prefix.log" 2>&1
+        if [[ ${DESCENT_STUDY:-0} == 1 ]]; then
+            REPLICATION=drops bash "$scripts/audit_courses.sh" "$root" "$prefix.pt" "$prefix.drops.json" >"$prefix.drops.log" 2>&1
+        fi
         REPLICATION=scratch bash "$scripts/audit_courses.sh" "$root" "$prefix.pt" "$prefix.dev.json" >"$prefix.dev.log" 2>&1
         if [[ ${MIXED:-0} == 1 ]]; then
             REPLICATION=mixed bash "$scripts/audit_courses.sh" "$root" "$prefix.pt" "$prefix.mixed.json" >"$prefix.mixed.log" 2>&1
@@ -37,7 +46,6 @@ run_method() {
     done
 }
 
-methods=(uniform deficit progress transfer)
 jobs=()
 for gpu in "${!methods[@]}"; do
     run_method "${methods[$gpu]}" "$gpu" "$@" &
@@ -47,8 +55,13 @@ status=0
 for job in "${jobs[@]}"; do wait "$job" || status=1; done
 if ((status)); then exit 1; fi
 for seed in "$@"; do
-    uv run --no-sync python "$scripts/score_courses.py" --dev "$out/"{uniform,deficit,progress,transfer}"_s$seed.dev.json"
+    prefixes=()
+    for method in "${methods[@]}"; do prefixes+=("$out/${method}_s$seed"); done
+    uv run --no-sync python "$scripts/score_courses.py" --dev "${prefixes[@]/%/.dev.json}"
+    if [[ ${DESCENT_STUDY:-0} == 1 ]]; then
+        uv run --no-sync python "$scripts/score_courses.py" --drops "${prefixes[@]/%/.drops.json}"
+    fi
     if [[ ${MIXED:-0} == 1 ]]; then
-        uv run --no-sync python "$scripts/score_courses.py" --mixed "$out/"{uniform,deficit,progress,transfer}"_s$seed.mixed.json"
+        uv run --no-sync python "$scripts/score_courses.py" --mixed "${prefixes[@]/%/.mixed.json}"
     fi
 done

@@ -219,7 +219,11 @@ parser.add_argument(
     "--ee_lost", type=float, default=0.0, help="Hand or foot height error that ends a tracking episode [m] (0: none)"
 )
 parser.add_argument("--tracker", action="store_true", help="Train a tracker: the policy observes the clip")
+parser.add_argument("--up_clips", default="", help="Clips that get an up task (default: all)")
 parser.add_argument("--down_clips", default="", help="Clips that get a down task, as 0,5 (default: all)")
+parser.add_argument(
+    "--uniform_down_starts", action="store_true", help="Sample descent tracking resets uniformly in time"
+)
 parser.add_argument(
     "--down_start", default="last", choices=["last", "mid", "first", "top"], help="Frame a down task starts on"
 )
@@ -306,6 +310,8 @@ parser.add_argument(
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
+if args.uniform_down_starts and (args.starts not in ("loss", "frontier") or "down" not in args.goals.split(",")):
+    parser.error("Uniform descent tracking resets require down tasks and a loss or frontier sampler")
 if args.course_offsets and (
     not args.full_courses or args.load or args.teacher or args.teacher_log or args.distill or args.replay_allocation
 ):
@@ -493,6 +499,8 @@ def climbable(clip, level):
     return not args.max_step or max(b - a for a, b in zip([slab] + heights, heights)) <= args.max_step
 
 
+up_clips = {int(c) for c in args.up_clips.split(",") if c}
+down_clips = {int(c) for c in args.down_clips.split(",") if c}
 for c, clip in enumerate(clips):
     with open(os.path.join(MOTIONS_DIR, f"{clip}_z{levels[len(levels) // 2]}.json")) as file:
         course = json.load(file).get("course")
@@ -530,11 +538,12 @@ for c, clip in enumerate(clips):
         if not climbable(clip, level):
             continue
         end = min(goal + steps(TAIL), stop - 1, last[k].item() - first[k].item() - 2) + 1
-        if "up" in args.goals.split(","):
+        number = int(clip.split("_")[1])
+        if "up" in args.goals.split(",") and (not up_clips or number in up_clips):
             tasks.append((k, first[k].item(), first[k].item() + goal, first[k].item() + end))
             names.append(f"{clip} z{level} up")
             strides.append(0)
-        down_ok = not args.down_clips or int(clip.split("_")[1]) in {int(c) for c in args.down_clips.split(",")}
+        down_ok = not down_clips or number in down_clips
         if "down" in args.goals.split(",") and down_ok and root_pose[last[k] - 1, 2] - root_pose[first[k], 2] < 0.2:
             # The way down starts on the last frame that stands on the box, with --down_start mid halfway through that
             # stretch, where the robot stands still rather than leaning off the edge, with first at its start, or with
@@ -554,6 +563,15 @@ for c, clip in enumerate(clips):
             names.append(f"{clip} z{level} updown")
             strides.append(0)
 tasks = torch.tensor(tasks, device=DEVICE)
+descent = torch.tensor([name.endswith(" down") for name in names], device=DEVICE)
+if args.uniform_down_starts and not descent.any():
+    parser.error("No descent tasks available at these clip IDs and levels")
+# Count actual tracking resets by frame. Task probabilities alone cannot distinguish
+# a reset before a step down from one that starts with both feet already on the floor.
+down_windows = {
+    name: (begin, goal) for name, (_, begin, goal, _) in zip(names, tasks.tolist()) if name.endswith(" down")
+}
+tracking_starts = torch.zeros(len(root_pose), device=DEVICE, dtype=torch.long)
 stride = torch.tensor(strides, device=DEVICE)
 WAYPOINTS = ((tasks[:, 2] - tasks[:, 1]) // stride.clamp(min=1)).clamp(min=1)
 # The waypoints a world on a course heads for from each rung: rung r starts on waypoint r, the last on the first.
@@ -799,7 +817,11 @@ def draw():
     if args.starts in ("loss", "frontier"):
         # A stretch of the way to the goal, drawn by the episodes that it loses, and a frame in it.
         stretch = torch.multinomial(stretch_shares[drawn], 1).squeeze(1)
-        way = (stretch + way) / (RUNGS - 1)
+        adaptive = (stretch + way) / (RUNGS - 1)
+        if args.uniform_down_starts:
+            way = torch.where((kind == 1) & descent[drawn], way, adaptive)
+        else:
+            way = adaptive
     frame = begin + (way * (goal - begin - steps(0.167))).long()
     if args.clean_starts:
         # A goal world draws again, up to four times, a frame that rests an unsafe link on a box; then starts at the
@@ -864,6 +886,9 @@ def start(worlds):
         initial_slot.copy_(torch.where(worlds[:T], pending_slot, initial_slot))
     sgs_running.copy_(torch.where(worlds[:T], sgs_next, sgs_running))
     tracks = (meta["kind"] == 1).float()[:, None]
+    if down_windows:
+        starts_down = worlds[:T] & descent[meta["task"][:T]] & (meta["kind"][:T] == 1)
+        tracking_starts.index_add_(0, episode[:T, 0].long(), starts_down.long())
     kind_weights = default_weights * (tracks * tracking_rewards + (1.0 - tracks) * goal_rewards + shared_rewards)
     weights.copy_(torch.where(worlds[:, None], kind_weights, weights))
     gamma.copy_(tracks[:T, 0] * args.gamma_track + (1.0 - tracks[:T, 0]) * args.gamma_goal)
@@ -1151,6 +1176,8 @@ fresh = torch.ones(N, 1, dtype=torch.bool, device=DEVICE)
 deadline = zeros(N)
 opening = torch.ones(N, dtype=torch.bool, device=DEVICE)
 ends = zeros(TASKS, WMAX + 1, 3)
+if args.frozen:
+    failure_terms = zeros(TASKS, RUNGS, WMAX + 1, len(terminations))
 
 
 def command(done=None):
@@ -1454,6 +1481,12 @@ def rollout(obs):
             cause = torch.where(success[T:] > 0, 0, torch.where(timeout, 1, 2))
             index = ((eval_task * (WMAX + 1) + segment) * 3 + cause)[ended]
             ends.view(-1).index_add_(0, index, torch.ones_like(index, dtype=ends.dtype))
+            # Keep the start rung separate so a landing after a real climb can be compared with a standing reset.
+            # Multiple limits can fire on one step. These flags are not mutually exclusive causes.
+            failure = ended & (success[T:] == 0)
+            slot = (eval_task * RUNGS + rung) * (WMAX + 1) + segment
+            flags = env.transition.termination_terms.torch[T:].float() * failure[:, None]
+            failure_terms.view(-1, len(terminations)).index_add_(0, slot, flags)
         if args.starts == "frontier":
             passed = (reached[:T] + success[:T]) > 0
             start_counts[0].index_add_(0, initial_slot, done[:T].float())
@@ -1683,6 +1716,9 @@ for k in range(1, args.iterations + 1):
             row["full/progress"] = (full_stats[2] / full_stats[0].clamp_min(1)).tolist()
             row["tracking_fraction"] = (transition_counts[1].sum() / transition_counts.sum()).item()
             full_stats.zero_()
+        if down_windows:
+            row["down_tracking_starts"] = {name: tracking_starts[i:j].tolist() for name, (i, j) in down_windows.items()}
+            tracking_starts.zero_()
         if args.allocation in ("progress", "transfer"):
             row["allocation_scores"] = allocation_score.tolist()
         history.append(row)
@@ -1728,7 +1764,11 @@ for k in range(1, args.iterations + 1):
             with open(args.out, "w") as file:
                 json.dump(
                     {"args": vars(args), "tasks": names, "seen": seen.tolist(), "history": history, "trials": trials}
-                    | ({"ends": ends.tolist()} if args.frozen else {}),
+                    | (
+                        {"ends": ends.tolist(), "terms": terminations, "failure_terms": failure_terms.tolist()}
+                        if args.frozen
+                        else {}
+                    ),
                     file,
                 )
         if args.save:
