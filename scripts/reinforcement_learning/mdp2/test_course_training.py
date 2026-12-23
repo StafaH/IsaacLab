@@ -17,7 +17,7 @@ import torch
 from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, stillness
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
-from score_courses import finish_speeds, mixed_losses
+from score_courses import finish_speeds, mixed_losses, score_drops
 from score_study import check_method
 from torch.nn import functional as F
 
@@ -124,6 +124,44 @@ def test_drop_support_requires_load_on_the_lower_foot_beyond_the_edge():
     assert history.passed.tolist() == [[True, False]]
     history.observe(feet, load.flip(1), torch.tensor([True]))
     assert history.passed.tolist() == [[True, True]]
+
+
+def test_drop_arrival_marks_only_the_first_on_box_command_per_world():
+    history = DropHistory(torch.zeros(3, 2), torch.zeros(3, 2), torch.zeros(3))
+    first = torch.tensor([True, False, False])
+    both = torch.tensor([True, True, False])
+    assert torch.equal(history.enter(first), first)
+    assert not history.enter(torch.zeros_like(first)).any()
+    assert history.enter(both).tolist() == [False, True, False]
+    assert torch.equal(history.arrived, both)
+
+
+def test_drop_probe_requires_a_matched_deadline_and_every_arrival(tmp_path):
+    path = tmp_path / "probe.json"
+    tasks = [f"climb_{i} z0.8 course" for first in (8500, 8600) for i in range(first, first + 24)]
+    args = dict(
+        frozen=True,
+        first_episode=True,
+        ladder="0,1",
+        levels="0.8",
+        segment=12,
+        deadline="segment",
+        drop_probe="matched",
+        eval_envs=96,
+    )
+    row = {"eval/episodes": [[1, 1, 0, 0, 0]] * 48, "eval/tasks": [[1, 0]] * 48, "eval/drop_arrivals": [1] * 48}
+    report = dict(args=args, tasks=tasks, history=[row], seen=[False] * 48, ends=[[[0, 0, 0], [1, 0, 1]]] * 48)
+    path.write_text(json.dumps(report))
+    _, rates = score_drops(path)
+    np.testing.assert_array_equal(rates.mean((0, 1)), [1, 1, 0])
+    row["eval/drop_arrivals"][0] = 0
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="arrival counts"):
+        score_drops(path)
+    args["deadline"] = "total"
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="segment deadline"):
+        score_drops(path)
 
 
 def test_reset_changes_only_future_discounts_and_advantage_groups():

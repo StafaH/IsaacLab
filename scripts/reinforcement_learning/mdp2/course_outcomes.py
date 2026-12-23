@@ -77,6 +77,13 @@ class DropHistory:
         self.direction = direction
         self.floor = floor
         self.passed = torch.zeros(len(edge), 2, dtype=torch.bool, device=edge.device)
+        self.arrived = torch.zeros(len(edge), dtype=torch.bool, device=edge.device)
+
+    def enter(self, on_top: torch.Tensor) -> torch.Tensor:
+        """Identify the first command after a real climb, excluding standing starts and later episodes."""
+        entering = on_top & ~self.arrived
+        self.arrived.logical_or_(on_top)
+        return entering
 
     def observe(self, feet: torch.Tensor, vertical_force: torch.Tensor, descending: torch.Tensor):
         """Track whether either ankle cleared the edge and a foot carried load near the lower floor.

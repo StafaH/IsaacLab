@@ -301,6 +301,11 @@ parser.add_argument(
     "--drop_audit", action="store_true", help="Record ankle crossings and lower support on one-box drops"
 )
 parser.add_argument(
+    "--drop_probe",
+    choices=("matched", "clear"),
+    help="Use a per-leg drop clock and optionally clear action memory once on top",
+)
+parser.add_argument(
     "--first_episode", action="store_true", help="Count only the first episode of each evaluation world"
 )
 parser.add_argument("--video", default=None, help="Path of an MP4 of the final policy in the evaluation worlds")
@@ -323,6 +328,10 @@ if args.course_trace and not (args.frozen and args.first_episode):
     parser.error("Course traces require a frozen first-episode evaluation")
 if args.drop_audit and not (args.frozen and args.first_episode and args.ladder == "0,1"):
     parser.error("A drop audit requires frozen first episodes from the floor and the box")
+if args.drop_probe and not (
+    args.drop_audit and args.deadline == "segment" and args.actor == "full" and not args.lead_in
+):
+    parser.error("A drop probe requires a full actor, --drop_audit and --deadline segment without a lead-in")
 if args.uniform_down_starts and (args.starts not in ("loss", "frontier") or "down" not in args.goals.split(",")):
     parser.error("Uniform descent tracking resets require down tasks and a loss or frontier sampler")
 if args.course_offsets and (
@@ -1226,6 +1235,8 @@ if args.drop_audit:
     foot_names = [f"{side}_ankle_roll_link" for side in ("left", "right")]
     foot_links = [body_names.index(name) for name in foot_names]
     foot_sensors = [drop_sensor.sensor_names.index(name) for name in foot_names]
+    if args.drop_probe:
+        action_columns = next(item.columns for item in env.mdp.spec().observations["policy"] if item.name == "actions")
 
 
 def command(done=None):
@@ -1306,7 +1317,16 @@ def evaluation_actions(learner, policy_obs, rows):
 
 
 def evaluation_input(policy_obs):
-    """Guide entry along the waypoint heading without changing the course or its scoring."""
+    """Apply any requested approach or action-history diagnostic to evaluation observations."""
+    if args.drop_probe:
+        entered = drops.enter(opening[T:] & (rung == 0) & (stride[eval_task] > 0) & (stage[T:] == 1))
+        if args.drop_probe == "clear":
+            # Preserve the arriving pose, velocity, contacts, terrain and deadline. Only the
+            # previous command in the policy input and its low-pass filter start afresh.
+            result = policy_obs.clone()
+            result[T:, action_columns] = policy_obs[T:, action_columns].masked_fill(entered[:, None], 0.0)
+            fresh[T:, 0].logical_or_(entered)
+            return result
     if not args.lead_in:
         return policy_obs
     result = policy_obs.clone()
@@ -1818,6 +1838,8 @@ for k in range(1, args.iterations + 1):
             row["eval/held_speed_sum"] = evaluation["speed"][leader].tolist()
         if args.drop_audit:
             row["eval/drop_milestones"] = drop_counts.tolist()
+            if args.drop_probe:
+                row["eval/drop_arrivals"] = zeros(TASKS).index_add_(0, eval_task, drops.arrived.float()).tolist()
         if down_windows:
             row["down_tracking_starts"] = {name: tracking_starts[i:j].tolist() for name, (i, j) in down_windows.items()}
             tracking_starts.zero_()

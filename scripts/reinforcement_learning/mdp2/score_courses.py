@@ -126,8 +126,9 @@ def score_drops(path: Path):
     args = data["args"]
     if not (args["frozen"] and args["first_episode"] and args["ladder"] == "0,1" and len(data["history"]) == 1):
         raise ValueError(f"{path} requires frozen first episodes from the floor and box")
-    if args["deadline"] != "total" or args["segment"] != 12 or args["levels"] != "0.8":
-        raise ValueError(f"{path} requires level 0.8 and 12 seconds per leg with a total deadline")
+    deadline = "segment" if args.get("drop_probe") else "total"
+    if args["deadline"] != deadline or args["segment"] != 12 or args["levels"] != "0.8":
+        raise ValueError(f"{path} requires level 0.8 and 12 seconds per leg with a {deadline} deadline")
     row = data["history"][0]
     expected, remainder = divmod(args["eval_envs"], 2 * len(data["tasks"]))
     if remainder or not expected:
@@ -146,6 +147,8 @@ def score_drops(path: Path):
             floor, top = np.rint(np.array(row["eval/tasks"][i][:2]) * expected).astype(int)
             # Only floor starters can fail before the box. Success requires being at the goal at the deadline.
             ascended = expected - ends[0, 1:].sum()
+            if args.get("drop_probe") and row["eval/drop_arrivals"][i] != ascended:
+                raise ValueError(f"Mismatched approach and arrival counts for {number} in {path}")
             if ends.sum() != 2 * expected or ends[:, 0].sum() != floor + top or not 0 <= floor <= ascended:
                 raise ValueError(f"Inconsistent leg totals on layout {number} in {path}")
             if "eval/stable_finishes" in row:
@@ -213,6 +216,8 @@ def score_descent_study(paths: list[Path]):
         training = json.loads(path.with_name(path.name.removesuffix(".drops.json") + ".json").read_text())
         config = training["args"].copy()
         audit, results = score_drops(path)
+        if audit.get("drop_probe"):
+            raise ValueError("The clip study requires original total deadlines without action interventions")
         if not config["save"] or Path(config.pop("save")).name != Path(audit.pop("load")).name:
             raise ValueError(f"Unmatched training and evaluation checkpoints in {path}")
         if training["history"][-1]["iteration"] != config["iterations"]:

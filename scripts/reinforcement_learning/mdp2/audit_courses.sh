@@ -10,7 +10,7 @@ set -euo pipefail
 scripts=$(dirname "$0")
 # Set REPLICATION=1 during preparation and scoring for 24 independent layouts per family.
 cap=() audit=()
-iterations=400 ladder=0,4
+iterations=400 ladder=0,4 deadline=total
 version=v36 seed=103 worlds=1088 split=--audit
 sets=lines:560-567,towers:570-577
 courses=560,561,562,563,564,565,566,567,570,571,572,573,574,575,576,577
@@ -45,6 +45,12 @@ elif [[ ${REPLICATION:-0} == drops ]]; then
     # The same approach, box footprint and landing at two heights. Start on the floor or on top.
     version=paired_drops seed=209 worlds=3136 split=--drops iterations=80 ladder=0,1
     audit=(--drop_audit)
+    # Auxiliary diagnostics. Renew the 12 s clock on arrival, optionally clearing the two
+    # sources of action memory for the first command on top. Preserve the original drop test.
+    if [[ -n ${DROP_PROBE:-} ]]; then
+        deadline=segment
+        audit+=(--drop_probe "$DROP_PROBE")
+    fi
     sets=drop@0.45+100:8400-8423,drop@0.58+200:8400-8423
     courses=$(seq -s, 8500 8523),$(seq -s, 8600 8623)
 elif [[ ${REPLICATION:-0} == dev || ${REPLICATION:-0} == scratch ]]; then
@@ -64,7 +70,7 @@ if [[ -n ${COURSE_TRACE:-} ]]; then audit+=(--course_trace "$COURSE_TRACE"); fi
 uv run --no-sync python "$scripts/train_parkour_course.py" \
     --gains stiff --residual_rad 0.5 --ema 0.5 --damping 0.1 --hidden 512 256 128 --actor full --root_height world \
     --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --hard 1 --impact_limit 1500 --contact_grace 10 \
-    --clips 5 --levels 0.8 --goals up --courses "$courses" --holdout_clips "$courses" --segment 12 --deadline total \
+    --clips 5 --levels 0.8 --goals up --courses "$courses" --holdout_clips "$courses" --segment 12 --deadline "$deadline" \
     --load "$2" --seed "$seed" --share 0 --num_envs 64 --eval_envs "$worlds" --ladder "$ladder" --first_episode --frozen \
     --iterations "$iterations" --log_interval "$iterations" --out "$3" "${audit[@]}"
 uv run --no-sync python "$scripts/score_courses.py" "$split" "$3"
