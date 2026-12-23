@@ -77,6 +77,8 @@ def training_settings(path: Path, seed: int):
     held = ~np.array(run["seen"])
     if config["allocation"] == "height":
         verify_matching(run, held)
+    if config["allocation"] == "deficit" and config["share"] and config["allocation_role"] != "practice":
+        verify_clip_failures(run, held)
     previous = 0
     for row in run["history"]:
         counts = np.asarray(row["transitions_by_task"])
@@ -89,6 +91,32 @@ def training_settings(path: Path, seed: int):
     variable = check_method(path.stem.removesuffix(f"_s{seed}"), config) | {"out", "save", "seed"}
     settings = {key: value for key, value in config.items() if key not in variable}
     return settings, {task for task, seen in zip(run["tasks"], run["seen"], strict=True) if seen}
+
+
+def verify_clip_failures(run: dict, held: np.ndarray):
+    """Recover tracking probabilities from completed goal trials starting on the motion."""
+    config = run["args"]
+    if config["interval"] != config["log_interval"] or config.get("gate"):
+        raise ValueError("Expected ungated clip failures logged at every allocation interval")
+    clips = ~held & np.array([not name.endswith(" course") for name in run["tasks"]])
+    if not clips.any():
+        raise ValueError("Expected at least one training clip")
+    # Use the four reference starts. The fifth, displaced start informs goal practice.
+    success = np.zeros((clips.sum(), 4))
+    expected = np.full(clips.sum(), 1 / clips.sum())
+    for row in run["history"]:
+        weights = np.asarray(row["task_shares"])[1]
+        observed = weights[clips]
+        if config["shuffle_allocation"]:
+            observed, expected = np.sort(observed), np.sort(expected)
+        if weights[~clips].any() or not np.allclose(observed, expected, rtol=0, atol=1.0e-6):
+            raise ValueError(f"Clip weights disagree with prior goal trials at update {row['iteration']}")
+        completed = np.asarray(row["eval/episodes"])[clips, :4] > 0
+        rates = np.asarray(row["eval/tasks"])[clips, :4]
+        success[completed] += config["smooth"] * (rates[completed] - success[completed])
+        failed = 1 - success.mean(axis=1)
+        priority = failed + 0.05 * max(failed.max(), 0.001)
+        expected = priority / priority.sum()
 
 
 def verify_matching(run: dict, held: np.ndarray):

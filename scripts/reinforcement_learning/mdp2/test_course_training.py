@@ -34,10 +34,32 @@ from parkour_clips import Descent
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
 from score_practice import curriculum, descent_starts
 from score_soles import penetration
-from score_study import check_method, hold_rates, verify_matching
+from score_study import check_method, hold_rates, verify_clip_failures, verify_matching
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_clip_weights_use_only_prior_completed_goal_episodes_on_training_references():
+    def block(i, weights, count):
+        return {
+            "iteration": i,
+            "task_shares": [[0.5, 0.5, 0, 0], weights],
+            "eval/episodes": [[count] * 5] * 4,
+            "eval/tasks": [[1, 1, 1, 1, 0], [0, 0, 0, 0, 1], [1] * 5, [0] * 5],
+        }
+
+    weights = [0.55 / 1.6, 1.05 / 1.6, 0, 0]
+    run = {
+        "args": {"interval": 1, "log_interval": 1, "smooth": 0.5, "shuffle_allocation": False},
+        "tasks": ["a up", "b down", "c course", "d walk"],
+        "history": [block(1, [0.5, 0.5, 0, 0], 1), block(2, weights, 0), block(3, weights, 1)],
+    }
+    held = np.array([False, False, False, True])
+    verify_clip_failures(run, held)
+    run["history"][2]["task_shares"][1] = [0.5, 0.5, 0, 0]
+    with pytest.raises(ValueError, match="prior goal trials at update 3"):
+        verify_clip_failures(run, held)
 
 
 def test_rotated_drop_targets_preserve_other_poses_and_facing():
