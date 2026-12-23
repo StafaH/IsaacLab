@@ -86,13 +86,16 @@ def test_practice_scores_match_autograd_with_imitation_and_changing_tasks():
     learner = HybridPPO(5, 3, 8, "cpu", hidden=(8,), steps=2, epochs=0, kinds=kinds, imitation=True)
     transfer = CourseTransfer(learner, torch.tensor([0, 1]), torch.tensor([False, True]), 6)
     transfer.sources.copy_(torch.tensor([[0, 1, 2, 3, 10, 11], [1, 0, 3, 2, 11, 10]]))
-    for _ in range(2):
-        obs = torch.randn(8, 5)
-        learner.act(obs, targets=torch.randn(8, 3), target_weights=kinds.float(), update_stats=False)
+    behavior_means = []
+    for shift in (0.0, 4.0):
+        obs = torch.randn(8, 5) + shift
+        learner.act(obs, targets=torch.randn(8, 3), target_weights=kinds.float())
+        # Keep the actual action-time normalization in the independent autograd calculation.
+        behavior_means.append(learner.policy(obs))
         learner.record(torch.randn(8), torch.zeros(8, dtype=torch.bool), torch.zeros(8, dtype=torch.bool))
     learner.update(obs, transfer=transfer)
     flat = learner.flat
-    policy = torch.distributions.Normal(learner.policy(flat["obs"]), learner.agent.log_std.exp())
+    policy = torch.distributions.Normal(torch.cat(behavior_means), learner.agent.log_std.exp())
     objective = policy.log_prob(flat["actions"]).sum(-1) * flat["advantages"]
     objective -= flat["target_weights"] * (policy.mean - flat["targets"]).square().sum(-1)
 

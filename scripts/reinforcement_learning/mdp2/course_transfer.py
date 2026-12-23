@@ -62,11 +62,11 @@ class CourseTransfer:
         )
         self.total = torch.zeros(2, num_tasks, device=targets.device)
         self.count = torch.zeros_like(self.total)
-        self.encoder = learner.agent.actor[:-1]
+        learner.capture_head_inputs()
 
     @torch.no_grad()
     def observe(self, learner):
-        """Score the rollout at the behavior means, using the current observation normalization."""
+        """Score the rollout at the behavior means and their own action-time features."""
         flat = learner.flat
         # At the behavior policy the unclipped PPO ratio is one. Include the imitation
         # gradient only where the tracker actually supplied a label.
@@ -75,8 +75,7 @@ class CourseTransfer:
         ascent *= learner.rl_coef
         if "targets" in flat:
             ascent += 2 * learner.imitation_coef * flat["target_weights"][:, None] * (flat["targets"] - means)
-        hidden = self.encoder(learner.agent.obs(flat["obs"]))
-        features = F.pad(hidden, (0, 1), value=1.0)
+        features = F.pad(learner.head_inputs.flatten(0, 1), (0, 1), value=1.0)
 
         def by_role(values):
             rows = values.view(learner.steps, learner.num_envs, -1)

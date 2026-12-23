@@ -22,6 +22,19 @@ class HybridPPO(PPO):
 
         self.buffer["kind"] = kinds.new_empty(self.steps, self.num_envs)
         self.buffer["discount"] = torch.empty_like(self.buffer["rewards"])
+        self.head_inputs = None
+
+    def capture_head_inputs(self):
+        """Store the features used to sample each training action, before observation statistics change."""
+        self.encoder = self.agent.actor[:-1]
+        self.head_inputs = self.buffer["obs"].new_empty(self.steps, self.num_envs, self.agent.actor[-1].in_features)
+
+    def _rollout_mean(self, normalized):
+        if self.head_inputs is None:
+            return super()._rollout_mean(normalized)
+        hidden = self.encoder(normalized)
+        self.head_inputs[self.t].copy_(hidden)
+        return self.agent.actor[-1](hidden)
 
     def record(self, reward, terminated, truncated):
         """Keep the objective in force when acting, before a reset can change the world's role."""
