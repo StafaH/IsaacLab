@@ -19,6 +19,7 @@ from course_matching import HeightMatching, clip_step
 from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, stillness
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
+from make_course_walks import walk_window
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
 from score_soles import penetration
 from score_study import check_method, verify_matching
@@ -311,7 +312,8 @@ def test_practice_scores_match_autograd_with_imitation_and_changing_tasks():
 def test_height_matching_counts_each_loss_once_and_forgets_the_previous_interval():
     # A flat start, two drops and a rise. The last row is ineligible for tracking.
     steps = torch.tensor([[0.0, -0.58, -0.34, 0.4]]).expand(5, -1)
-    matcher = HeightMatching(steps, torch.tensor([0.4, 0.6, -0.35, -0.6, 0.0]))
+    clips = torch.tensor([0.4, 0.6, -0.35, -0.6, 0.0])
+    matcher = HeightMatching(steps, clips, clips != 0)
     matcher.record(torch.full((4,), 4), torch.tensor([0, 1, 1, 2]), torch.tensor([True, True, True, False]))
     # The two ascents tie for last when the robot falls from 58 cm. Among the
     # sixteen ordered pairs, the near descent wins seven and the far one five.
@@ -321,6 +323,38 @@ def test_height_matching_counts_each_loss_once_and_forgets_the_previous_interval
     torch.testing.assert_close(matcher.read(), uniform)
     matcher.record(torch.tensor([4]), torch.tensor([3]), torch.tensor([True]))
     torch.testing.assert_close(matcher.read(), torch.tensor([7, 5, 2, 2, 0]) / 16)
+
+
+def test_walk_window_uses_the_initial_heading_and_preserves_the_source():
+    poses = np.zeros((160, 36))
+    poses[:, 5:7] = np.sqrt(0.5)
+    poses[:, 1] = 2 * np.clip((np.arange(160) - 33) / 90, 0, 1)
+    original = poses.copy()
+    assert walk_window(poses) == 18
+    np.testing.assert_array_equal(poses, original)
+
+
+def test_matching_prefers_walks_for_flat_legs_without_sampling_the_course_as_a_walk():
+    tracking = torch.tensor([True, True, True, False])
+    clips = torch.tensor([0.4, -0.4, 0.0, 0.0])
+    steps = torch.zeros((4, 1))
+    matcher = HeightMatching(steps, clips, tracking)
+    matcher.record(torch.tensor([3]), torch.tensor([0]), torch.tensor([True]))
+    weights = matcher.read()
+    torch.testing.assert_close(weights, torch.tensor([2, 2, 5, 0]) / 9)
+    first = {
+        "iteration": 100,
+        "full/step_heights": steps.tolist(),
+        "clip/step_heights": clips.tolist(),
+        "task_shares": [[0, 0, 0, 1], [1 / 3, 1 / 3, 1 / 3, 0]],
+        "full/episodes": [1, 0],
+        "full/completion": [0, 0],
+        "full/failed_legs": [[0], [0], [0], [1]],
+    }
+    second = dict(first, iteration=200, task_shares=[[0, 0, 0, 1], weights.tolist()])
+    config = dict(interval=100, log_interval=100, shuffle_allocation=False)
+    run = dict(args=config, tasks=["a up", "b down", "c walk", "d course"], history=[first, second])
+    verify_matching(run, np.zeros(4, dtype=bool))
 
 
 def test_matching_audit_uses_the_prior_interval_and_checks_shuffled_weights():

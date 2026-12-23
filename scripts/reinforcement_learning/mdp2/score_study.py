@@ -94,14 +94,18 @@ def verify_matching(run: dict, held: np.ndarray):
     first = run["history"][0]
     legs = np.asarray(first["full/step_heights"], np.float32)
     clips = np.asarray(first["clip/step_heights"], np.float32)
-    eligible = clips != 0
+    walking = np.array([name.endswith(" walk") for name in run["tasks"]])
+    if clips[walking].any():
+        raise ValueError("Expected zero step height for walking references")
+    eligible = (clips != 0) | (walking & ~held)
     courses = np.array([name.endswith(" course") for name in run["tasks"]])
     if not eligible.any() or eligible[held | courses].any() or legs[held | ~courses].any():
         raise ValueError("Invalid matching library or terrain")
     # Count ordered pairs won by each clip. Use the same precision as the training geometry.
     target = legs.reshape(-1, 1)
     candidates = clips[eligible]
-    distance = np.abs(target - candidates) / (np.abs(target) + np.abs(candidates))
+    magnitude = np.abs(target) + np.abs(candidates)
+    distance = np.abs(target - candidates) / np.where(magnitude == 0, np.float32(1), magnitude)
     score = 1 - distance
     higher = score[:, :, None] > score[:, None, :]
     tied = score[:, :, None] == score[:, None, :]

@@ -28,6 +28,7 @@ if [[ $method == prepare ]]; then
     uv run --no-sync python "$scripts/make_long_courses.py" "$root/v20/motions" "$PARKOUR_MOTIONS" 24 "$sets"
 fi
 clips=0,5,22,23
+walk=
 up=0,5,22,23
 down=0,5
 if [[ ${HEIGHT_STUDY:-0} == 1 ]]; then
@@ -48,6 +49,18 @@ if [[ ${HEIGHT_STUDY:-0} == 1 ]]; then
     clips=0,5,15,22,23,24,924,1020,1024
     up=0,5,22,23,1020,1024
     down=0,5,15,24,924,1020
+fi
+# Six straight walks supplement six climbs and six descents on a fresh study root.
+if [[ ${WALK_REFERENCES:-0} == 1 ]]; then
+    if [[ ${HEIGHT_STUDY:-0} != 1 ]]; then
+        echo "Walking references require HEIGHT_STUDY=1" >&2
+        exit 2
+    fi
+    if [[ $method == prepare ]]; then
+        uv run --no-sync python "$scripts/make_course_walks.py" "${LAFAN_G1:?}" "$PARKOUR_MOTIONS"
+    fi
+    walk=,1300,1301,1302,1303,1304,1305
+    clips+=$walk
 fi
 if [[ $method == prepare ]]; then exit 0; fi
 : "${PARKOUR_ROBOT_USD:?}"
@@ -77,7 +90,7 @@ case "$method" in
 esac
 IFS=, read -ra routes <<< "$courses"
 if [[ ${SOLID_BOXES:-0} == 1 ]]; then opts+=(--solid_boxes); fi
-IFS=, read -ra references <<< "$up,$down"
+IFS=, read -ra references <<< "$up,$down$walk"
 # Each task gets the same number of complete evaluation ladders.
 eval_worlds=$(( (${#references[@]} + ${#routes[@]}) * 8 ))
 uv run --no-sync python "$scripts/train_parkour_course.py" \

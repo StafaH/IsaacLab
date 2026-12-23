@@ -557,7 +557,15 @@ up_clips = {int(c) for c in args.up_clips.split(",") if c}
 down_clips = {int(c) for c in args.down_clips.split(",") if c}
 for c, clip in enumerate(clips):
     with open(os.path.join(MOTIONS_DIR, f"{clip}_z{levels[len(levels) // 2]}.json")) as file:
-        course = json.load(file).get("course")
+        layout = json.load(file)
+    if "walking" in layout:
+        if len(levels) != 1:
+            parser.error("Use a single terrain level with walking references")
+        tasks.append((c, first[c].item(), last[c].item() - 1, last[c].item()))
+        names.append(f"{clip} z{levels[0]} walk")
+        strides.append(0)
+        continue
+    course = layout.get("course")
     if course is not None:
         # Every level of a course has its own waypoints: a tower turns where its own boxes do.
         for row, level in enumerate(levels):
@@ -612,6 +620,7 @@ for c, clip in enumerate(clips):
             names.append(f"{clip} z{level} updown")
             strides.append(0)
 tasks = torch.tensor(tasks, device=DEVICE)
+walking = torch.tensor([name.endswith(" walk") for name in names], device=DEVICE)
 descent = torch.tensor([name.endswith(" down") for name in names], device=DEVICE)
 if args.uniform_down_starts and not descent.any():
     parser.error("No descent tasks available at these clip IDs and levels")
@@ -827,7 +836,9 @@ def write_episodes(task, frame, tracks, offset, index):
     values[:, 5] = (1.0 - tracks) * args.radius
     # A goal world has the time that the clip takes to its goal and some, and a tracking world as much: it holds the
     # last frame of its clip for as long as a goal world may stand at the goal.
-    values[:, 6] = tracks * (goal - frame + steps(args.extra)) + (1.0 - tracks) * 1.0e9
+    # A walking window can end mid-stride. Avoid asking the tracker to hold that moving pose.
+    tail = (~walking[index]) * steps(args.extra)
+    values[:, 6] = tracks * (goal - frame + tail) + (1.0 - tracks) * 1.0e9
     values[:, 7] = tracks * 1.0e9 + (1.0 - tracks) * (goal - frame + steps(args.extra))
     values[:, 8:11] = offset
     # On a course, the goal steps through the waypoints after the one it starts on, with time for each.

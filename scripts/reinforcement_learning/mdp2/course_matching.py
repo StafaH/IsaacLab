@@ -27,6 +27,8 @@ def steps_between_surfaces(layout: dict, waypoints: np.ndarray) -> np.ndarray:
 
 def clip_step(layout: dict, direction: str) -> float:
     """Represent an up or down task by its largest single step above the supporting slab."""
+    if direction == "walk" and "walking" in layout:
+        return 0.0
     heights = [box["size"] for box in layout["boxes"]]
     slab = max((z for x, y, z in heights if min(x, y) >= 3.0), default=0.0)
     platforms = sorted(z for x, y, z in heights if min(x, y) < 3.0)
@@ -40,18 +42,19 @@ class HeightMatching:
     """Draw a failed leg, then prefer the closer of two uniform demonstrations.
 
     Signed height similarity is one minus the absolute difference divided by the sum of
-    magnitudes. Opposite directions tie at zero. A turn or flat walk has no preferred clip.
+    magnitudes. Opposite directions tie at zero. Two flat steps match exactly.
     Precompute the exact tournament probability for every training leg, including ties.
     The tracker gets the average of those distributions over the last interval of failures.
     """
 
-    def __init__(self, steps: torch.Tensor, clips: torch.Tensor):
-        self.ids = clips.nonzero().flatten()
+    def __init__(self, steps: torch.Tensor, clips: torch.Tensor, tracking: torch.Tensor):
+        self.ids = tracking.nonzero().flatten()
         if not self.ids.numel():
             raise ValueError("Height matching requires at least one tracking task")
         reference = clips[self.ids]
         query = steps.flatten()[:, None]
-        scores = 1 - (query - reference).abs() / (query.abs() + reference.abs())
+        magnitude = query.abs() + reference.abs()
+        scores = 1 - (query - reference).abs() / torch.where(magnitude == 0, 1.0, magnitude)
         self.votes = tournament(scores, torch.ones_like(scores, dtype=torch.bool))
         self.failures = torch.zeros_like(steps)
         self.steps = steps
@@ -73,7 +76,9 @@ class HeightMatching:
                 steps[i, : course["waypoints"] - 1] = steps_between_surfaces(layout, waypoints)
             else:
                 clips[i] = clip_step(layout, kind)
-        return cls(torch.as_tensor(steps, device=tracking.device), torch.as_tensor(clips, device=tracking.device))
+        return cls(
+            torch.as_tensor(steps, device=tracking.device), torch.as_tensor(clips, device=tracking.device), tracking
+        )
 
     def record(self, tasks, reached, lost):
         """Charge each failed full start once to its next target, including the last goal hold."""
