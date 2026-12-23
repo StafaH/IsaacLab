@@ -192,6 +192,7 @@ if __name__ == "__main__":
     split.add_argument("--unified", action="store_true", help="Use the new one-stage confirmation split")
     split.add_argument("--dev", action="store_true", help="Use the one-stage development split")
     split.add_argument("--mixed", action="store_true", help="Use continuous crossings followed by a tower")
+    split.add_argument("--mixed_test", action="store_true", help="Reserved combined courses for confirmation")
     split.add_argument("--drops", action="store_true", help="Matched single-box heights and starts")
     split.add_argument("--descent_study", action="store_true", help="Four paired drop reports with training logs")
     options = parser.parse_args()
@@ -215,6 +216,8 @@ if __name__ == "__main__":
     families = (("Lines", start), ("Towers", tower_start))
     if options.mixed:
         families, count = (("Mixed", 8200),), 24
+    if options.mixed_test:
+        families, count = (("Mixed", 8700),), 24
     for family, number in families:
         print(family)
         reference = score(options.reports[0], number, count)

@@ -1,0 +1,126 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Compare matched from-scratch G1 samplers over independent training seeds and shared course layouts.
+
+Pass the training directory, --seeds 201 202 203 and --methods progress transfer uniform deficit.
+Use --confirmation for .test.json and .mixed_test.json reports from the reserved layouts.
+Differences are relative to the first method. Repeated starts stay together within each layout.
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+
+
+def crossed_interval(delta: np.ndarray):
+    """Resample whole seeds and whole layouts, keeping each layout common to every sampled seed."""
+    seeds, layouts = delta.shape
+    rng = np.random.default_rng(17)
+    seed = rng.integers(seeds, size=(10000, seeds, 1))
+    layout = rng.integers(layouts, size=(10000, 1, layouts))
+    return np.quantile(delta[seed, layout].mean((1, 2)), [0.025, 0.975])
+
+
+def training_settings(path: Path, seed: int):
+    """Reject transfers of trained state, held-out exposure or missing training transitions."""
+    run = json.loads(path.read_text())
+    config = run["args"]
+    if config["seed"] != seed or config["frozen"] or not config["course_offsets"]:
+        raise ValueError(f"Expected training seed {seed} with the terrain curriculum in {path}")
+    if any(config.get(key) for key in ("teacher", "teacher_log", "load", "distill", "replay_allocation")):
+        raise ValueError(f"Expected a random initial policy in {path}")
+    if Path(config["save"]).stem != path.stem or run["history"][-1]["iteration"] != config["iterations"]:
+        raise ValueError(f"Expected a final training report in {path}")
+    held = ~np.array(run["seen"])
+    previous = 0
+    for row in run["history"]:
+        counts = np.asarray(row["transitions_by_task"])
+        steps = (row["iteration"] - previous) * config["steps"]
+        expected = steps * config["num_envs"]
+        tracked = steps * round(config["num_envs"] * config["share"])
+        if steps <= 0 or counts[:, held].any() or counts.sum() != expected or counts[1].sum() != tracked:
+            raise ValueError(f"Invalid interaction budget or held-out exposure in {path}")
+        previous = row["iteration"]
+    variable = {"allocation", "allocation_role", "shuffle_allocation", "out", "save", "seed"}
+    settings = {key: value for key, value in config.items() if key not in variable}
+    return settings, {task for task, seen in zip(run["tasks"], run["seen"], strict=True) if seen}
+
+
+def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range):
+    """Average nominal and displaced starts equally after checking first-episode and safety settings."""
+    report = json.loads(path.read_text())
+    config = report["args"]
+    if not config["frozen"] or not config["first_episode"] or config["ladder"] != "0,4":
+        raise ValueError(f"Expected frozen first episodes from both starts in {path}")
+    if Path(config["load"]).name != checkpoint or config["deadline"] != "total" or config["segment"] != 12:
+        raise ValueError(f"Incorrect checkpoint or course deadline in {path}")
+    if (config["unsafe_limit"], config["impact_limit"], config["contact_grace"]) != (300, 1500, 10):
+        raise ValueError(f"Inconsistent contact limits in {path}")
+    (row,) = report["history"]
+    rows = []
+    for number in numbers:
+        task = f"climb_{number} z0.8 course"
+        i = report["tasks"].index(task)
+        if task in trained or report["seen"][i] or row["eval/episodes"][i] != [32, 0, 0, 0, 32]:
+            raise ValueError(f"Unbalanced or overlapping evaluation for {task} in {path}")
+        hits = np.rint(32 * np.asarray(row["eval/tasks"][i])[[0, 4]]).astype(int)
+        stable = np.asarray(row["eval/stable_finishes"][i])[[0, 4]]
+        ends = np.asarray(report["ends"][i])
+        if (stable < 0).any() or (stable > hits).any() or ends[:, 0].sum() != hits.sum() or ends.sum() != 64:
+            raise ValueError(f"Invalid outcome totals for {task} in {path}")
+        rows.append([hits.sum() / 64, stable.sum() / 64, hits[0] / 32, hits[1] / 32])
+    return np.asarray(rows), {k: v for k, v in config.items() if k not in ("load", "out")}
+
+
+def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bool):
+    """Report per-seed rates and paired differences with descriptive intervals."""
+    if len(set(seeds)) != len(seeds) or len(seeds) < 2 or len(set(methods)) != len(methods) or len(methods) < 2:
+        raise ValueError("Provide at least two distinct seeds and two distinct methods without repetitions")
+    families = {
+        "combined": ("mixed_test" if confirmation else "mixed", 8700 if confirmation else 8200, 24),
+        "horizontal": ("test" if confirmation else "dev", 8000 if confirmation else 6400, 24 if confirmation else 4),
+        "tower": ("test" if confirmation else "dev", 8100 if confirmation else 6500, 24 if confirmation else 4),
+    }
+    conditions = {}
+    rates = {key: [] for key in families}
+    for method in methods:
+        for seed in seeds:
+            name = f"{method}_s{seed}"
+            settings, trained = training_settings(folder / f"{name}.json", seed)
+            if conditions.setdefault("training", (settings, trained)) != (settings, trained):
+                raise ValueError(f"Training settings differ for {name}")
+            for family, (suffix, first, count) in families.items():
+                values, audit = read_family(
+                    folder / f"{name}.{suffix}.json", f"{name}.pt", trained, range(first, first + count)
+                )
+                if conditions.setdefault(family, audit) != audit:
+                    raise ValueError(f"Evaluation settings differ for {family} in {name}")
+                rates[family].append(values)
+    print(f"Seeds {seeds}. Paired changes vs {methods[0]} in percentage points. Intervals resample seeds and layouts.")
+    for family, collected in rates.items():
+        values = np.stack(collected).reshape(len(methods), len(seeds), -1, 4)
+        print(f"{family} ({values.shape[2]} layouts)")
+        for name, scores in zip(methods, values, strict=True):
+            total, held, nominal, displaced = scores.mean((0, 1))
+            per_seed = " ".join(f"{v:.1%}" for v in scores[:, :, 0].mean(1))
+            print(f"  {name} {total:.1%}, held {held:.1%}, nominal {nominal:.1%}, displaced {displaced:.1%}")
+            print(f"    completion by seed {per_seed}")
+            if name != methods[0]:
+                delta = 100 * (scores[:, :, 0] - values[0, :, :, 0])
+                lower, upper = crossed_interval(delta)
+                print(f"    mean change {delta.mean():+.1f} (95% interval {lower:+.1f} to {upper:+.1f})")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--methods", nargs="+", required=True)
+    parser.add_argument("--seeds", type=int, nargs="+", required=True)
+    parser.add_argument("--confirmation", action="store_true")
+    args = parser.parse_args()
+    compare(args.folder, args.methods, args.seeds, args.confirmation)

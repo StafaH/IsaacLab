@@ -37,6 +37,10 @@ elif [[ ${REPLICATION:-0} == mixed ]]; then
     version=unified_mixed seed=208 worlds=1600 split=--mixed iterations=480
     sets=mixed:8200-8223
     courses=$(seq -s, 8200 8223)
+elif [[ ${REPLICATION:-0} == mixed_test ]]; then
+    version=mixed_test seed=211 worlds=1600 split=--mixed_test iterations=480
+    sets=mixed:8700-8723
+    courses=$(seq -s, 8700 8723)
 elif [[ ${REPLICATION:-0} == drops ]]; then
     # The same approach, box footprint and landing at two heights. Start on the floor or on top.
     version=paired_drops seed=209 worlds=3136 split=--drops iterations=80 ladder=0,1
