@@ -9,7 +9,7 @@
 set -euo pipefail
 scripts=$(dirname "$0")
 # Set REPLICATION=1 during preparation and scoring for 24 independent layouts per family.
-cap=()
+cap=() audit=()
 iterations=400 ladder=0,4
 version=v36 seed=103 worlds=1088 split=--audit
 sets=lines:560-567,towers:570-577
@@ -40,6 +40,7 @@ elif [[ ${REPLICATION:-0} == mixed ]]; then
 elif [[ ${REPLICATION:-0} == drops ]]; then
     # The same approach, box footprint and landing at two heights. Start on the floor or on top.
     version=paired_drops seed=209 worlds=3136 split=--drops iterations=80 ladder=0,1
+    audit=(--drop_audit)
     sets=drop@0.45+100:8400-8423,drop@0.58+200:8400-8423
     courses=$(seq -s, 8500 8523),$(seq -s, 8600 8623)
 elif [[ ${REPLICATION:-0} == dev || ${REPLICATION:-0} == scratch ]]; then
@@ -60,5 +61,5 @@ uv run --no-sync python "$scripts/train_parkour_course.py" \
     --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --hard 1 --impact_limit 1500 --contact_grace 10 \
     --clips 5 --levels 0.8 --goals up --courses "$courses" --holdout_clips "$courses" --segment 12 --deadline total \
     --load "$2" --seed "$seed" --share 0 --num_envs 64 --eval_envs "$worlds" --ladder "$ladder" --first_episode --frozen \
-    --iterations "$iterations" --log_interval "$iterations" --out "$3"
+    --iterations "$iterations" --log_interval "$iterations" --out "$3" "${audit[@]}"
 uv run --no-sync python "$scripts/score_courses.py" "$split" "$3"

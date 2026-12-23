@@ -28,7 +28,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 import warp as wp
-from course_outcomes import FinishHistory, completed_goal
+from course_outcomes import DropHistory, FinishHistory, completed_goal
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
 from isaaclab_experimental import mdp2
@@ -297,6 +297,9 @@ parser.add_argument("--snapshot_interval", type=int, default=0, help="Also save 
 parser.add_argument("--load", default=None, help="Path of a policy to start from")
 parser.add_argument("--frozen", action="store_true", help="Evaluate the loaded policy without training it")
 parser.add_argument(
+    "--drop_audit", action="store_true", help="Record ankle crossings and lower support on one-box drops"
+)
+parser.add_argument(
     "--first_episode", action="store_true", help="Count only the first episode of each evaluation world"
 )
 parser.add_argument("--video", default=None, help="Path of an MP4 of the final policy in the evaluation worlds")
@@ -312,6 +315,8 @@ parser.add_argument(
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
+if args.drop_audit and not (args.frozen and args.first_episode and args.ladder == "0,1"):
+    parser.error("A drop audit requires frozen first episodes from the floor and the box")
 if args.uniform_down_starts and (args.starts not in ("loss", "frontier") or "down" not in args.goals.split(",")):
     parser.error("Uniform descent tracking resets require down tasks and a loss or frontier sampler")
 if args.course_offsets and (
@@ -1178,6 +1183,27 @@ if args.frozen:
     evaluation["stable"] = zeros(A, TASKS, RUNGS)
     final_target = root_pose[tasks[eval_task, 2], :3] + tile_origin[tasks[eval_task, 0]]
     finish_history = FinishHistory(final_target, steps(1.0), **cfg.task.quantities["at_goal"].params)
+if args.drop_audit:
+    # Geometry in tile coordinates. The forward axis of each drop box points toward its landing.
+    geometry = zeros(TASKS, 5)
+    for i in course_tasks.tolist():
+        clip, level, _ = names[i].split()
+        with open(os.path.join(MOTIONS_DIR, f"{clip}_{level}.json")) as file:
+            layout = json.load(file)
+        if layout["course"]["waypoints"] != 3 or len(layout["boxes"]) != 2:
+            parser.error("A drop audit requires a single box on a slab")
+        slab, box = layout["boxes"]
+        direction = torch.tensor([math.cos(box["yaw"]), math.sin(box["yaw"])], device=DEVICE)
+        geometry[i, :2] = torch.tensor(box["centre"][:2], device=DEVICE) + 0.5 * box["size"][0] * direction
+        geometry[i, 2] = slab["centre"][2] + 0.5 * slab["size"][2]
+        geometry[i, 3:] = direction
+    boundary = geometry[eval_task, :3] + tile_origin[tasks[eval_task, 0]]
+    drops = DropHistory(boundary[:, :2], geometry[eval_task, 3:], boundary[:, 2])
+    drop_counts = zeros(TASKS, RUNGS, 2)
+    drop_sensor = env.scene["contact_forces"]
+    foot_names = [f"{side}_ankle_roll_link" for side in ("left", "right")]
+    foot_links = [body_names.index(name) for name in foot_names]
+    foot_sensors = [drop_sensor.body_names.index(name) for name in foot_names]
 
 
 def command(done=None):
@@ -1297,6 +1323,10 @@ def rollout(obs):
         if args.frozen:
             last_leg = episode[T:, 0] + episode[T:, 11] * (stage[T:] + 1) >= episode[T:, 2]
             finish_history.observe(robot.data.root_link_pose_w.torch[T:], last_leg, episode[T:, 5])
+            if args.drop_audit:
+                feet = robot.data.body_link_pose_w.torch[T:, foot_links, :3]
+                loads = drop_sensor.data.net_normal_forces_w_history.torch[T:, :, foot_sensors, 2].abs().amax(dim=1)
+                drops.observe(feet, loads, opening[T:] & last_leg & (stride[eval_task] > 0))
         obs, reward, terminated, truncated, _ = env.step(command())
         # Observation refresh can recompute the course and clear its one-step "advanced" state.
         # The transition retains the exact waypoint bonus that the environment paid for this action.
@@ -1480,6 +1510,8 @@ def rollout(obs):
             # Where and how the evaluation episodes on courses end: on the segment after the waypoint they last
             # reached, and at the goal, out of time, or early (a fall, or off the tile).
             ended = counted & (stride[eval_task] > 0)
+            if args.drop_audit:
+                drop_counts.view(-1, 2).index_add_(0, eval_task * RUNGS + rung, (drops.passed & ended[:, None]).float())
             segment = (rung % (RUNGS - 1) + reached[T:].long()).clamp(max=WMAX)
             timeout = truncated[T:] | end_flags[T:, deadline_index]
             cause = torch.where(success[T:] > 0, 0, torch.where(timeout, 1, 2))
@@ -1722,6 +1754,8 @@ for k in range(1, args.iterations + 1):
             full_stats.zero_()
         if args.frozen:
             row["eval/stable_finishes"] = evaluation["stable"][leader].tolist()
+        if args.drop_audit:
+            row["eval/drop_milestones"] = drop_counts.tolist()
         if down_windows:
             row["down_tracking_starts"] = {name: tracking_starts[i:j].tolist() for name, (i, j) in down_windows.items()}
             tracking_starts.zero_()

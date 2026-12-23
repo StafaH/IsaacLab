@@ -35,3 +35,26 @@ class FinishHistory:
         stable = success & (self.duration >= self.steps)
         self.duration.masked_fill_(done, 0)
         return stable
+
+
+class DropHistory:
+    """Pre-terminal milestones on the far side of the single box in a matched drop test."""
+
+    def __init__(self, edge: torch.Tensor, direction: torch.Tensor, floor: torch.Tensor):
+        self.edge = edge
+        self.direction = direction
+        self.floor = floor
+        self.passed = torch.zeros(len(edge), 2, dtype=torch.bool, device=edge.device)
+
+    def observe(self, feet: torch.Tensor, vertical_force: torch.Tensor, descending: torch.Tensor):
+        """Track whether either ankle cleared the edge and a foot carried load near the lower floor.
+
+        A foot must meet all three conditions at once. A sole on the top surface can still carry
+        load while the other leg swings over the edge. The final, possibly unsafe, impact on the
+        reset step is deliberately excluded.
+        """
+        beyond = ((feet[:, :, :2] - self.edge[:, None]) * self.direction[:, None]).sum(-1) > 0
+        low = (feet[:, :, 2] - self.floor[:, None]).abs() < 0.12
+        supported = low & (vertical_force > 30.0)
+        self.passed[:, 0] |= descending & beyond.any(dim=1)
+        self.passed[:, 1] |= descending & (beyond & supported).any(dim=1)

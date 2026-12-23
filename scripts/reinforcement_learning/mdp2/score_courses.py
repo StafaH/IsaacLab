@@ -73,6 +73,7 @@ def score_drops(path: Path):
         results = []
         failures = []
         stable = []
+        milestones = []
         for number in range(first, first + 24):
             i = data["tasks"].index(f"climb_{number} z0.8 course")
             if data["seen"][i] or row["eval/episodes"][i] != [expected, expected, 0, 0, 0]:
@@ -88,6 +89,15 @@ def score_drops(path: Path):
                 if (counts < 0).any() or (counts > [floor, top]).any():
                     raise ValueError(f"Inconsistent one-second finishes on layout {number} in {path}")
                 stable.append(counts)
+            if "eval/drop_milestones" in row:
+                passed = np.asarray(row["eval/drop_milestones"][i][:2], dtype=int)
+                if (
+                    (passed < 0).any()
+                    or (passed[:, 1] > passed[:, 0]).any()
+                    or (passed[:, 0] > [ascended, expected]).any()
+                ):
+                    raise ValueError(f"Inconsistent descent milestones on layout {number} in {path}")
+                milestones.append(passed)
             if "failure_terms" in data:
                 # Rung zero climbed here, rung one started here. Segment one is the descent in both cases.
                 flags = np.asarray(data["failure_terms"][i], dtype=int)[:2, 1]
@@ -101,6 +111,11 @@ def score_drops(path: Path):
             f"{path.stem} {height} cm: reached top {ascended}/{total}, finished from floor {floor}/{total},"
             f" finished after arrival {floor}/{ascended}, finished from standing on top {top}/{total}"
         )
+        if milestones:
+            for name, (edge, supported), starts in zip(
+                ("after climb", "standing"), np.sum(milestones, axis=0), (ascended, total)
+            ):
+                print(f"  {name}, ankle past edge {edge}/{starts}, lower support before end {supported}/{starts}")
         if stable:
             held_floor, held_top = np.sum(stable, axis=0).astype(int)
             print(

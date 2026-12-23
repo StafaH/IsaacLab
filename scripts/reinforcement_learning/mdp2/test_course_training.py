@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from course_outcomes import FinishHistory, completed_goal
+from course_outcomes import DropHistory, FinishHistory, completed_goal
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
 from torch.nn import functional as F
@@ -41,6 +41,18 @@ def test_continuous_finish_cannot_span_an_excursion_or_a_reset():
     pose[2, 2] = 0.2
     history.observe(pose, torch.tensor([True, True, True, False]), radius)
     assert history.finish(all_worlds, all_worlds).tolist() == [True, False, False, False]
+
+
+def test_drop_support_requires_load_on_the_lower_foot_beyond_the_edge():
+    # Approach along -y. The left ankle has passed the edge and the right foot still supports the robot on top.
+    history = DropHistory(torch.tensor([[1.0, 3.0]]), torch.tensor([[0.0, -1.0]]), torch.tensor([0.1]))
+    feet = torch.tensor([[[1.0, 2.9, 0.14], [1.0, 3.1, 0.64]]])
+    load = torch.tensor([[0.0, 300.0]])
+    history.observe(feet, load.flip(1), torch.tensor([False]))
+    history.observe(feet, load, torch.tensor([True]))
+    assert history.passed.tolist() == [[True, False]]
+    history.observe(feet, load.flip(1), torch.tensor([True]))
+    assert history.passed.tolist() == [[True, True]]
 
 
 def test_reset_changes_only_future_discounts_and_advantage_groups():
