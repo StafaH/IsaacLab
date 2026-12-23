@@ -51,7 +51,7 @@ elif [[ ${REPLICATION:-0} == mixed_test || ${REPLICATION:-0} == mixed_near_test 
         sets=mixed_near@0.52+100:8700-8723
         courses=$(seq -s, 8800 8823)
     fi
-elif [[ ${REPLICATION:-0} == drops ]]; then
+elif [[ ${REPLICATION:-0} == drops || ${REPLICATION:-0} == drops_test ]]; then
     # The same approach, box footprint and landing at two heights. Start on the floor or on top.
     version=paired_drops seed=209 worlds=3136 split=--drops iterations=80 ladder=0,1
     audit=(--drop_audit)
@@ -64,6 +64,15 @@ elif [[ ${REPLICATION:-0} == drops ]]; then
     fi
     sets=drop@0.45+100:8400-8423,drop@0.58+200:8400-8423
     courses=$(seq -s, 8500 8523),$(seq -s, 8600 8623)
+    if [[ $REPLICATION == drops_test ]]; then
+        if [[ -n ${DROP_PROBE:-} ]]; then
+            echo "The reserved drops use the original total deadline" >&2
+            exit 2
+        fi
+        version=paired_drops_test seed=212 split=--drops_test
+        sets=drop@0.45+100:8900-8923,drop@0.58+200:8900-8923
+        courses=$(seq -s, 9000 9023),$(seq -s, 9100 9123)
+    fi
 elif [[ ${REPLICATION:-0} == dev || ${REPLICATION:-0} == scratch ]]; then
     version=unified seed=206 worlds=576 split=--dev
     if [[ $REPLICATION == scratch ]]; then version=scratch; fi

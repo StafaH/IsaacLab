@@ -456,6 +456,22 @@ def drop_report():
     return dict(args=args, tasks=tasks, history=[row], seen=[False] * 48, ends=[[[0, 0, 0], [1, 0, 1]]] * 48)
 
 
+def test_reserved_drops_reject_development_footprints_and_restarted_clocks(tmp_path, drop_report):
+    path = tmp_path / "held.json"
+    drop_report["args"]["seed"] = 212
+    path.write_text(json.dumps(drop_report))
+    with pytest.raises(ValueError, match="reserved drop seed and total deadline"):
+        score_drops(path, confirmation=True)
+    drop_report["args"].update(drop_probe=None, deadline="total")
+    path.write_text(json.dumps(drop_report))
+    with pytest.raises(ValueError, match="climb_9000"):
+        score_drops(path, confirmation=True)
+    drop_report["tasks"] = [f"climb_{i} z0.8 course" for first in (9000, 9100) for i in range(first, first + 24)]
+    path.write_text(json.dumps(drop_report))
+    _, rates = score_drops(path, confirmation=True)
+    np.testing.assert_array_equal(rates.mean((0, 1)), [1, 1, 0])
+
+
 def test_drop_probe_requires_a_matched_deadline_and_every_arrival(tmp_path, drop_report):
     path = tmp_path / "probe.json"
     report = drop_report

@@ -11,6 +11,7 @@ For each policy save REPLICATION=drops reports as METHOD_sSEED.d90.json (unmodif
 .d52.json (DROP_DISTANCE=0.52) and .d11.json (DROP_DISTANCE=0.11).
 Pass --near to include .mixed_near.json reports on the same layouts at 52 cm.
 Pass --confirmation for only the reserved courses, including .mixed_near_test.json with --near.
+Add --reserved_drops to include REPLICATION=drops_test replays in a separate probe directory.
 For development, --motions points to paired_drops/motions for optional 52 cm trajectory diagnostics.
 """
 
@@ -97,7 +98,7 @@ def contrasts(before: np.ndarray, after: np.ndarray):
             yield f"interaction vs {method}", delta[0] - delta[i]
 
 
-def read_probes(folder: Path, training: Path, seeds: list[int], settings: dict):
+def read_probes(folder: Path, training: Path, seeds: list[int], settings: dict, *, confirmation=False):
     """Keep both starts and all distances for each policy. Validate the loaded checkpoint paths."""
     cells = []
     for method in METHODS:
@@ -107,7 +108,7 @@ def read_probes(folder: Path, training: Path, seeds: list[int], settings: dict):
             for cm in (90, 52, 11):
                 path = folder / f"{tag}.d{cm}.json"
                 with contextlib.redirect_stdout(io.StringIO()):
-                    config, rates = score_drops(path)
+                    config, rates = score_drops(path, confirmation=confirmation)
                 if Path(config.pop("load")).resolve() != (training / f"{tag}.pt").resolve():
                     raise ValueError(f"Incorrect training checkpoint for {path}")
                 if config.pop("drop_distance", None) != (None if cm == 90 else cm / 100):
@@ -137,7 +138,9 @@ def report(label, before, after):
         print(f"  {name} {100 * difference.mean():+.1f} (95% interval {lower:+.1f} to {upper:+.1f}) by seed {seeds}")
 
 
-def compare(fixed: Path, varied: Path, probes: Path, seeds: list[int], *, confirmation: bool, near: bool):
+def compare(
+    fixed: Path, varied: Path, probes: Path, seeds: list[int], *, confirmation: bool, near: bool, reserved_drops=False
+):
     original, base = collect(fixed, METHODS, seeds, confirmation, near=near)
     changed, new = collect(varied, METHODS, seeds, confirmation, near=near)
     for settings, enabled in ((original, False), (changed, True)):
@@ -149,10 +152,10 @@ def compare(fixed: Path, varied: Path, probes: Path, seeds: list[int], *, confir
     if original != changed:
         raise ValueError("Unmatched training or evaluation conditions")
     print(f"Seeds {seeds}. Differences in percentage points with crossed seed and layout resampling.")
-    if not confirmation:
+    if not confirmation or reserved_drops:
         settings = {}
-        a = read_probes(probes / "fixed", fixed, seeds, settings)
-        b = read_probes(probes / "varied", varied, seeds, settings)
+        a = read_probes(probes / "fixed", fixed, seeds, settings, confirmation=confirmation)
+        b = read_probes(probes / "varied", varied, seeds, settings, confirmation=confirmation)
         for d, cm in ((1, 52), (0, 90), (2, 11)):
             for h, height in ((1, 58), (0, 45)):
                 for j, start in ((2, "top"), (1, "floor")):
@@ -177,9 +180,20 @@ if __name__ == "__main__":
     parser.add_argument("--near", action="store_true")
     parser.add_argument("--confirmation", action="store_true")
     parser.add_argument("--motions", type=Path)
+    parser.add_argument("--reserved_drops", action="store_true")
     args = parser.parse_args()
     if args.motions and args.confirmation:
         parser.error("Drop traces are development diagnostics only")
-    compare(args.fixed, args.varied, args.probes, args.seeds, confirmation=args.confirmation, near=args.near)
+    if args.reserved_drops and not args.confirmation:
+        parser.error("Use --confirmation to evaluate the reserved drops")
+    compare(
+        args.fixed,
+        args.varied,
+        args.probes,
+        args.seeds,
+        confirmation=args.confirmation,
+        near=args.near,
+        reserved_drops=args.reserved_drops,
+    )
     if args.motions:
         report_approach(args.probes, args.motions, args.seeds)

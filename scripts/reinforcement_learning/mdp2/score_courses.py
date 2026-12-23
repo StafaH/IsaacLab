@@ -145,13 +145,15 @@ def score(path: Path, first: int, size: int):
     return data["tasks"], data["seen"], args, rates
 
 
-def score_drops(path: Path):
+def score_drops(path: Path, *, confirmation=False):
     """Compare identical one-box layouts at two heights, separating ascent from descent."""
     data = json.loads(path.read_text())
     args = data["args"]
     if not (args["frozen"] and args["first_episode"] and args["ladder"] == "0,1" and len(data["history"]) == 1):
         raise ValueError(f"{path} requires frozen first episodes from the floor and box")
     deadline = "segment" if args.get("drop_probe") else "total"
+    if confirmation and (deadline != "total" or args.get("seed") != 212):
+        raise ValueError(f"Expected the reserved drop seed and total deadline in {path}")
     if args["deadline"] != deadline or args["segment"] != 12 or args["levels"] != "0.8":
         raise ValueError(f"{path} requires level 0.8 and 12 seconds per leg with a {deadline} deadline")
     row = data["history"][0]
@@ -159,7 +161,8 @@ def score_drops(path: Path):
     if remainder or not expected:
         raise ValueError(f"Unbalanced evaluation in {path}")
     by_height = []
-    for first, height in ((8500, 45), (8600, 58)):
+    low, high = (9000, 9100) if confirmation else (8500, 8600)
+    for first, height in ((low, 45), (high, 58)):
         results = []
         failures = []
         stable = []
@@ -320,6 +323,7 @@ if __name__ == "__main__":
     split.add_argument("--mixed_near", action="store_true", help="Combined courses with 52 cm landing commands")
     split.add_argument("--mixed_near_test", action="store_true", help="Reserved combined courses with 52 cm landings")
     split.add_argument("--drops", action="store_true", help="Matched single-box heights and starts")
+    split.add_argument("--drops_test", action="store_true", help="Reserved single-box heights and starts")
     split.add_argument(
         "--arrival_pair", action="store_true", help="Matched descent clock with and without action memory"
     )
@@ -331,9 +335,9 @@ if __name__ == "__main__":
     if options.descent_study:
         score_descent_study(options.reports)
         raise SystemExit(0)
-    if options.drops:
+    if options.drops or options.drops_test:
         for report in options.reports:
-            score_drops(report)
+            score_drops(report, confirmation=options.drops_test)
         raise SystemExit(0)
     start, count = (560, 8) if options.audit else (460, 4)
     tower_start = start + 10
