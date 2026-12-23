@@ -31,6 +31,7 @@ import warp as wp
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
 from isaaclab_experimental import mdp2
+from parkour_clips import standing_windows
 from ppo import Agent
 
 import isaaclab_tasks  # noqa: F401
@@ -523,12 +524,7 @@ for c, clip in enumerate(clips):
     with open(os.path.join(MOTIONS_DIR, f"{clip}_z{levels[len(levels) // 2]}.json")) as file:
         top = max(box["size"][2] for box in json.load(file)["boxes"] if box["size"][0] < 3.0)
     pose = root_pose[first[k] : last[k]]
-    up = 1.0 - 2.0 * (pose[:, 3] ** 2 + pose[:, 4] ** 2)
-    speed = torch.gradient(pose[:, :3], spacing=env.step_dt, dim=0)[0].norm(dim=-1)
-    standing = (pose[:, 2] - pose[0, 2] > 0.8 * top - 0.12) & (up > 0.94) & (speed < 0.5)
-    # The stretches of consecutive frames that stand on a box, as their first frame and the frame after their last.
-    edges = torch.diff(standing.int(), prepend=standing.new_zeros(1).int(), append=standing.new_zeros(1).int())
-    stretches = list(zip(edges.eq(1).nonzero().flatten().tolist(), edges.eq(-1).nonzero().flatten().tolist()))
+    stretches = standing_windows(pose, top, env.step_dt)
     if not stretches or max(stop - begin for begin, stop in stretches) < steps(0.2):
         continue
     begin, stop = max(stretches, key=lambda stretch: stretch[1] - stretch[0])

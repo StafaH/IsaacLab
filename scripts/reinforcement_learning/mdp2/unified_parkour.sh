@@ -39,9 +39,11 @@ case "$method" in
     transfer_original|transfer_even|transfer_forward|transfer_forward_even)
         # Same six task slots, terrain origins, and ascent references in every cell.
         # Only the two descent references and the reset distribution for their trackers vary.
-        clips=0,14,5,21,22,23
+        # At z0.8 clips 15 and 24 point within 30 degrees of the descent at both ends
+        # and have median standing foot clearance within 3 cm. See parkour_clips.py.
+        clips=0,15,5,24,22,23
         opts=(--allocation transfer)
-        if [[ $method == *forward* ]]; then down=14,21; fi
+        if [[ $method == *forward* ]]; then down=15,24; fi
         if [[ $method == *_even ]]; then opts+=(--uniform_down_starts); fi
         ;;
     *_clips|*_practice) opts=(--allocation "${method%_*}" --allocation_role "${method##*_}") ;;
