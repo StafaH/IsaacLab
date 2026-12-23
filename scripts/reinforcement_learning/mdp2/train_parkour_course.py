@@ -1801,7 +1801,9 @@ for k in range(1, args.iterations + 1):
                 f" of {WAYPOINTS[t].item()}, by start {' '.join(f'{v:.2f}' for v in row['eval/tasks'][t])}"
             )
         if args.out:
-            with open(args.out, "w") as file:
+            # Live monitors should see one complete interval even while a long history is being serialized.
+            temporary = f"{args.out}.{os.getpid()}.tmp"
+            with open(temporary, "w") as file:
                 json.dump(
                     {"args": vars(args), "tasks": names, "seen": seen.tolist(), "history": history, "trials": trials}
                     | (
@@ -1811,6 +1813,7 @@ for k in range(1, args.iterations + 1):
                     ),
                     file,
                 )
+            os.replace(temporary, args.out)
         if args.save:
             torch.save(learners[0].agent.state_dict(), args.save)
     if args.save and args.snapshot_interval and k % args.snapshot_interval == 0:
