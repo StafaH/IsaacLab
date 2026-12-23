@@ -16,7 +16,15 @@ import numpy as np
 import pytest
 import torch
 from course_matching import HeightMatching, clip_step
-from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, link_linear_velocity, stillness
+from course_outcomes import (
+    DropHistory,
+    FinishClock,
+    FinishHistory,
+    FinishMotion,
+    completed_goal,
+    link_linear_velocity,
+    stillness,
+)
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
 from make_course_walks import walk_window
@@ -28,6 +36,28 @@ from score_study import check_method, verify_matching
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_finish_clock_uses_saved_time_only_on_the_final_renewal_of_full_courses():
+    clock = FinishClock(torch.tensor([0, 4, 10]), segment=12)
+    episode = torch.zeros(4, 16)
+    episode[:, 12] = 12
+    task = torch.tensor([0, 1, 1, 2])
+    stage = torch.tensor([2, 1, 2, 8])
+    length = torch.tensor([15, 16, 17, 86])
+    clock.renew(episode, task, stage, length)
+    assert episode[:, 12].tolist() == [12, 12, 30, 33]
+    # MDP2 increments the step counter before reaching the next waypoint.
+    episode[:, 7] = length + 1 + episode[:, 12]
+    stage += 1
+    for elapsed in [0, 11, 12]:
+        clock.renew(episode, task, stage, length + 1 + elapsed)
+        clock.observe(torch.tensor([True, True, False, True]))
+    assert clock.read() == {"final_steps": 6, "extra_steps": 2, "extra_held": 1}
+    episode[2, 7] += 1
+    clock.renew(episode, task, stage, length + 14)
+    with pytest.raises(RuntimeError, match="Incorrect course deadline"):
+        clock.read()
 
 
 def test_reset_lead_counts_only_frames_strictly_before_landing_and_outside_grace():

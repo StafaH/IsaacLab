@@ -27,6 +27,46 @@ def completed_goal(goal_reward: torch.Tensor, flags: torch.Tensor, deadline_inde
     return (goal_reward > 0) & flags[:, deadline_index] & (flags.count_nonzero(dim=1) == 1) & ~truncated
 
 
+class FinishClock:
+    """Spend the unused course budget on the final leg of full-height training runs.
+
+    Only the designated full-start worlds use this clock. A zero leg count marks a
+    task on an easier rung. The MDP still advances each waypoint and sets its own
+    deadline, so the critic sees the new budget on the transition into the last leg.
+    """
+
+    def __init__(self, legs: torch.Tensor, segment: int):
+        self.legs = legs
+        self.segment = segment
+        self.counts = torch.zeros(4, device=legs.device, dtype=torch.long)
+
+    def renew(self, episode, task, stage, length):
+        """Set the renewal amount before MDP2 increments the episode length and checks proximity."""
+        legs = self.legs[task]
+        total = legs * self.segment
+        renewal = episode[:, 12]
+        renewal.copy_(torch.where(stage + 2 == legs, total - length - 1, renewal))
+        # On the final leg the last renewal is retained. Its difference from the
+        # absolute deadline gives the negative of the clock at waypoint entry.
+        final = stage + 1 == legs
+        deadline = episode[:, 7]
+        self.late = final & (length + renewal - deadline >= self.segment)
+        self.counts[0] += final.sum()
+        self.counts[1] += (final & (deadline != total)).sum()
+        self.counts[2] += self.late.sum()
+
+    def observe(self, holding):
+        """Count extra transitions that actually earned the existing balance reward."""
+        self.counts[3] += (self.late & holding).sum()
+
+    def read(self):
+        final, errors, extra, held = self.counts.tolist()
+        if errors:
+            raise RuntimeError(f"Incorrect course deadline on {errors} of {final} final-leg steps")
+        self.counts.zero_()
+        return {"final_steps": final, "extra_steps": extra, "extra_held": held}
+
+
 def stillness(velocity: torch.Tensor, radius: float) -> torch.Tensor:
     """Scale the hold reward by motion relative to one goal radius per second.
 

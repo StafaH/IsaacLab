@@ -30,7 +30,15 @@ import numpy as np
 import torch
 import warp as wp
 from course_matching import HeightMatching
-from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, link_linear_velocity, stillness
+from course_outcomes import (
+    DropHistory,
+    FinishClock,
+    FinishHistory,
+    FinishMotion,
+    completed_goal,
+    link_linear_velocity,
+    stillness,
+)
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
 from isaaclab_experimental import mdp2
@@ -140,6 +148,11 @@ parser.add_argument("--sgs_temperature", type=float, default=2.0)
 parser.add_argument("--sgs_floor", type=float, default=1.0e-4, help="Least weight of a start, so every one is drawn")
 parser.add_argument(
     "--deadline", default="total", choices=["total", "segment"], help="Time of a course: in all, or per waypoint"
+)
+parser.add_argument(
+    "--finish_clock",
+    action="store_true",
+    help="Give the last leg of full-height whole training runs the remaining course budget",
 )
 parser.add_argument("--teacher_log", default=None, help="Path of the log of the teacher, for its success per task")
 parser.add_argument("--holdout_levels", default="", help="Levels that no training world gets, as 0.9,1.1")
@@ -358,6 +371,10 @@ if args.allocation == "height" and (not args.course_offsets or args.allocation_r
     parser.error("Height matching requires a course ladder, both allocation roles and tracking worlds")
 if args.fixed_walk and (args.allocation != "height" or args.shuffle_allocation):
     parser.error("Fixed walking probabilities require height matching without shuffling")
+if args.finish_clock and not (
+    args.course_offsets and args.deadline == "segment" and args.hold > 0 and args.progress and not args.frozen
+):
+    parser.error("The finish clock requires segment deadlines, a training ladder, progress and hold rewards")
 if args.vary_walk_distance and not (args.full_courses and args.course_offsets):
     parser.error("Varying walking distances requires a course ladder starting on flat terrain")
 if (args.allocation_role != "both" or args.shuffle_allocation) and (
@@ -738,6 +755,7 @@ if args.schedule == "credit":
     shares[0], shares[1] = base + args.delta, base - args.delta
 # A reset probability and the resulting fraction of transitions differ when episode lengths vary.
 full_count = 0
+finish_clock = None
 terrain_ladder = None
 matching = None
 transfer = None
@@ -755,6 +773,10 @@ if args.full_courses:
     if not (seen[targets] & (stride[targets] > 0)).all():
         parser.error("Only training courses can supply full runs")
     full_tasks = torch.tensor(targets, device=DEVICE).repeat(full_count // len(targets))
+    if args.finish_clock:
+        legs = torch.zeros_like(WAYPOINTS)
+        legs[targets] = WAYPOINTS[targets]
+        finish_clock = FinishClock(legs, steps(args.segment))
     is_tower = root_pose[tasks[:, 2], 2] > root_pose[tasks[:, 1], 2] + 0.2
     if is_tower[full_tasks].sum() * 2 != full_count:
         parser.error("Provide equal numbers of lines and towers for full runs")
@@ -1416,8 +1438,13 @@ def evaluation_input(policy_obs):
     return result
 
 
-def observe_evaluation():
-    """Observe first-episode poses and loads before the step can reset a finished world."""
+def prepare_finish():
+    """Renew training clocks or record evaluation poses before a step can reset a world."""
+    if finish_clock is not None:
+        full = slice(full_count)
+        finish_clock.renew(episode[full], meta["task"][full], stage[full], length[full])
+    if not args.frozen:
+        return
     last_leg = episode[T:, 0] + episode[T:, 11] * (stage[T:] + 1) >= episode[T:, 2]
     finish_history.observe(robot.data.root_link_pose_w.torch[T:], last_leg, episode[T:, 5])
     finish_motion.observe(link_linear_velocity(robot.data, slice(T, None), finish_links))
@@ -1439,6 +1466,8 @@ def hold_reward(final, delta, upright):
     """Keep the original goal tolerances, upper bound and cost of a missed goal."""
     near = (delta[:, :2].norm(dim=-1) < args.radius) & (delta[:, 2].abs() < 0.15)
     reward = args.hold * env.step_dt * (final & upright & near).float()
+    if finish_clock is not None:
+        finish_clock.observe(reward[:full_count] > 0)
     if args.quiet_finish:
         reward *= stillness(link_linear_velocity(robot.data, slice(T), finish_links), args.radius)
     return reward
@@ -1483,8 +1512,7 @@ def rollout(obs):
                     obs["policy"][train[a]], obs["critic"][train[a]], *imitation, update_stats=not args.frozen
                 )
                 actions[evals[a]] = evaluation_actions(ppo, eval_input, evals[a])
-        if args.frozen:
-            observe_evaluation()
+        prepare_finish()
         obs, reward, terminated, truncated, _ = env.step(command())
         # Observation refresh can recompute the course and clear its one-step "advanced" state.
         # The transition retains the exact waypoint bonus that the environment paid for this action.
@@ -1919,6 +1947,8 @@ for k in range(1, args.iterations + 1):
             row["full/episodes"] = full_stats[0].tolist()
             row["full/completion"] = (full_stats[1] / full_stats[0].clamp_min(1)).tolist()
             row["full/progress"] = (full_stats[2] / full_stats[0].clamp_min(1)).tolist()
+            if finish_clock is not None:
+                row["full/finish_clock"] = finish_clock.read()
             row["tracking_fraction"] = (transition_counts[1].sum() / transition_counts.sum()).item()
             if matching is not None:
                 row["full/failed_legs"] = matching.failures.long().tolist()

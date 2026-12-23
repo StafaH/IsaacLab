@@ -91,6 +91,7 @@ case "$method" in
 esac
 IFS=, read -ra routes <<< "$courses"
 if [[ ${SOLID_BOXES:-0} == 1 ]]; then opts+=(--solid_boxes); fi
+if [[ ${FINISH_CLOCK:-0} == 1 ]]; then opts+=(--finish_clock); fi
 IFS=, read -ra references <<< "$up,$down$walk"
 # Each task gets the same number of complete evaluation ladders.
 eval_worlds=$(( (${#references[@]} + ${#routes[@]}) * 8 ))
