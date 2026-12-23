@@ -207,7 +207,8 @@ def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range, 
         raise ValueError(f"Unexpected drop probe during evaluation in {path}")
     if config.pop("contact_regions", False):
         raise ValueError(f"Use standard evaluations for the main comparison in {path}")
-    if any(config.pop(key, False) for key in ("quiet_finish", "vary_walk_distance", "fixed_walk", "finish_clock")):
+    interventions = ("quiet_finish", "vary_walk_distance", "fixed_walk", "finish_clock", "vary_landings")
+    if any(config.pop(key, False) for key in interventions):
         raise ValueError(f"Unexpected training condition during evaluation in {path}")
     return np.asarray(rows), {k: v for k, v in config.items() if k not in ("load", "out", "course_trace")}
 

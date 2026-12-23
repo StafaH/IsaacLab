@@ -39,12 +39,27 @@ from hybrid_ppo import HybridPPO
 from make_course_walks import walk_window
 from parkour_clips import Descent
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
+from score_landings import contrasts
 from score_practice import curriculum, descent_starts
 from score_soles import penetration
 from score_study import check_method, hold_rates, verify_clip_failures, verify_matching
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_landing_contrasts_use_paired_differences_before_averaging():
+    base = np.zeros((3, 2, 2))
+    base[0, 0, 0] = 0.25
+    varied = base.copy()
+    varied[0, 0, 0] += 0.5
+    varied[1, 1, 0] += 0.25
+    result = dict(contrasts(base, varied))
+    np.testing.assert_allclose(result["mean change"], [[0.5 / 3, 0], [0.25 / 3, 0]])
+    np.testing.assert_allclose(result["varied deficit minus deficit_practice"], [[0.75, 0], [-0.25, 0]])
+    np.testing.assert_allclose(result["interaction vs deficit_practice"], [[0.5, 0], [-0.25, 0]])
+    with pytest.raises(ValueError, match="matched methods"):
+        dict(contrasts(base, varied[:, :, :1]))
 
 
 def test_landing_variation_rotates_across_levels_and_layouts_and_preserves_other_poses():
