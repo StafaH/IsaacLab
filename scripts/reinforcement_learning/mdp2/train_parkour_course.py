@@ -28,7 +28,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 import warp as wp
-from course_transfer import CourseTransfer, tournament
+from course_transfer import CourseLadder, CourseTransfer, tournament
 from hybrid_ppo import HybridPPO
 from isaaclab_experimental import mdp2
 from ppo import Agent
@@ -100,6 +100,7 @@ parser.add_argument(
     help="Adapt task sampling in these training worlds and keep the other role uniform",
 )
 parser.add_argument("--full_courses", default="", help="Training course IDs for fixed full runs from waypoint zero")
+parser.add_argument("--course_offsets", default="", help="Route ID offsets from flat to full height, ending in 0")
 parser.add_argument("--smooth", type=float, default=0.5, help="Weight of the last trial in the success of a task")
 parser.add_argument("--gate", action="store_true", help="Give a kind of world to a task only when it can teach it")
 parser.add_argument(
@@ -300,6 +301,10 @@ parser.add_argument(
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
+if args.course_offsets and (
+    not args.full_courses or args.load or args.teacher or args.teacher_log or args.distill or args.replay_allocation
+):
+    parser.error("The terrain curriculum trains a random policy from demonstrations with no pretrained weights or logs")
 if args.allocation == "transfer" and not args.full_courses:
     parser.error("Transfer allocation requires --full_courses")
 if args.allocation_role != "both" and (not args.full_courses or args.allocation == "uniform"):
@@ -643,6 +648,7 @@ if args.schedule == "credit":
     shares[0], shares[1] = base + args.delta, base - args.delta
 # A reset probability and the resulting fraction of transitions differ when episode lengths vary.
 full_count = 0
+terrain_ladder = None
 transfer = None
 allocation_score = torch.zeros_like(task_shares)
 if args.full_courses:
@@ -662,6 +668,20 @@ if args.full_courses:
     fixed_kind = (torch.arange(T, device=DEVICE) >= T - round(T * args.share)).long()
     full_stats = zeros(3, 2)
     full_family = is_tower[full_tasks].long()
+    if args.course_offsets:
+        offsets = [int(x) for x in args.course_offsets.split(",")]
+        if offsets[-1] != 0 or len(set(offsets)) != len(offsets):
+            parser.error("Use distinct offsets ending in zero")
+        indices = {int(name.split()[0].split("_")[1]): i for i, name in enumerate(names) if name.endswith(" course")}
+        numbers = [int(names[i].split()[0].split("_")[1]) for i in targets]
+        variants = [[indices[number + offset] for number in numbers] for offset in offsets]
+        stages = torch.tensor(variants, device=DEVICE)
+        if not seen[stages].all() or stages.unique().numel() != stages.numel():
+            parser.error("The terrain curriculum needs disjoint training courses at every level")
+        terrain_ladder = CourseLadder(stages.repeat(1, full_count // len(ids)), is_tower, kind_seen)
+        kind_seen = terrain_ladder.mask()
+        task_shares.copy_(kind_seen.float() / kind_seen.sum(1, keepdim=True))
+        full_tasks.copy_(terrain_ladder.routes())
 transition_counts = torch.zeros((2, TASKS), dtype=torch.long, device=DEVICE)
 replay = {}
 if args.replay_allocation:
@@ -872,7 +892,8 @@ for a in range(A):
     ppo.imitation_coef.fill_(args.imitation)
     learners.append(ppo)
 if args.allocation == "transfer":
-    transfer = CourseTransfer(learners[0], full_tasks, is_tower, TASKS)
+    reference = full_family if terrain_ladder is not None else is_tower[full_tasks]
+    transfer = CourseTransfer(learners[0], torch.arange(full_count, device=DEVICE), reference, TASKS)
 if args.load:
     for ppo in learners:
         ppo.agent.load_state_dict(torch.load(args.load))
@@ -1389,7 +1410,10 @@ def rollout(obs):
             transfer.sources[learners[0].t - 1].copy_(task_index[full_count:])
         if full_count:
             ended = done[:full_count].float()
-            distance = (reached[:full_count] + success[:full_count]) / WAYPOINTS[full_tasks]
+            running_tasks = meta["task"][:full_count]
+            distance = (reached[:full_count] + success[:full_count]) / WAYPOINTS[running_tasks]
+            if terrain_ladder is not None:
+                terrain_ladder.record(running_tasks, ended, distance)
             full_stats.index_add_(1, full_family, torch.stack([ended, success[:full_count], ended * distance]))
         transition_counts.view(-1).index_add_(0, task_index, torch.ones_like(task_index))
         index = arm[:T] * 2 + meta["kind"][:T]
@@ -1452,6 +1476,12 @@ def schedule(k):
         shares.fill_(1.0 if k < args.switch else args.share)
     if k % args.interval:
         return
+    if terrain_ladder is not None:
+        terrain_ladder.advance()
+        full_tasks.copy_(terrain_ladder.routes())
+        kind_seen.copy_(terrain_ladder.mask())
+        if args.allocation == "uniform":
+            task_shares.copy_(kind_seen.float() / kind_seen.sum(1, keepdim=True))
     # The success of every task from every rung, smoothed over the trials.
     ended = trial["episodes"].sum(0)
     rate = trial["success"].sum(0) / ended.clamp(min=1.0)
@@ -1635,6 +1665,8 @@ for k in range(1, args.iterations + 1):
             row["style"] = {**style.log, "reward": (style_seen[0] / style_seen[1].clamp(min=1.0)).item()}
             style_seen.zero_()
         if full_count:
+            if terrain_ladder is not None:
+                row["terrain_levels"] = terrain_ladder.level.tolist()
             row["full/episodes"] = full_stats[0].tolist()
             row["full/completion"] = (full_stats[1] / full_stats[0].clamp_min(1)).tolist()
             row["full/progress"] = (full_stats[2] / full_stats[0].clamp_min(1)).tolist()

@@ -5,19 +5,15 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 # Compare all four samplers on separate devices. Usage: compare_parkour.sh RUN_ROOT [SEED...]
-# Use identical budgets, clip teacher, and optional PARKOUR_INIT. MIXED=1 also scores continuous
+# Use identical budgets, raw motions, and random initialization. MIXED=1 also scores continuous
 # courses after training. Prepare their geometry once with REPLICATION=mixed audit_courses.sh RUN_ROOT prepare.
 set -euo pipefail
 root=$1
 shift
 if [[ $# == 0 ]]; then set -- 180; fi
 scripts=$(dirname "$0")
-out=$root/unified
+out=$root/scratch
 if [[ ! -d $out/motions ]]; then bash "$scripts/unified_parkour.sh" "$root" prepare; fi
-if [[ -n ${PARKOUR_INIT:-} ]]; then
-    out=$out/finetune
-    mkdir -p "$out"
-fi
 for seed in "$@"; do
     for method in uniform deficit progress transfer; do
         if [[ -e ${out}/${method}_s${seed}.log ]]; then
@@ -34,7 +30,7 @@ run_method() {
     for seed in "$@"; do
         prefix=$out/${method}_s$seed
         bash "$scripts/unified_parkour.sh" "$root" "$method" "$seed" >"$prefix.log" 2>&1
-        REPLICATION=dev bash "$scripts/audit_courses.sh" "$root" "$prefix.pt" "$prefix.dev.json" >"$prefix.dev.log" 2>&1
+        REPLICATION=scratch bash "$scripts/audit_courses.sh" "$root" "$prefix.pt" "$prefix.dev.json" >"$prefix.dev.log" 2>&1
         if [[ ${MIXED:-0} == 1 ]]; then
             REPLICATION=mixed bash "$scripts/audit_courses.sh" "$root" "$prefix.pt" "$prefix.mixed.json" >"$prefix.mixed.log" 2>&1
         fi

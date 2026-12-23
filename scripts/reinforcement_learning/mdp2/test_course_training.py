@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from course_transfer import CourseTransfer, tournament
+from course_transfer import CourseLadder, CourseTransfer, tournament
 from hybrid_ppo import HybridPPO
 from torch.nn import functional as F
 
@@ -130,3 +130,20 @@ def test_matched_drop_changes_only_the_box_height_and_top_pose(courses):
     assert low["centre"][:2] == high["centre"][:2]
     assert low["size"][:2] == high["size"][:2]
     assert low["yaw"] == high["yaw"]
+
+
+def test_course_ladder_advances_each_family_only_from_its_current_routes():
+    # The six courses are matched line/tower pairs at three heights. The last task is held out.
+    routes = torch.tensor([[0, 1], [2, 3], [4, 5]])
+    eligible = torch.tensor([[True] * 6 + [False], [False] * 7])
+    ladder = CourseLadder(routes, torch.tensor([False] * 5 + [True, False]), eligible)
+    torch.testing.assert_close(ladder.routes(), torch.tensor([0, 1]))
+    assert ladder.mask()[0].tolist() == [True, True, True, True, False, False, False]
+    ladder.record(ladder.routes(), torch.ones(2), torch.tensor([0.5, 0.25]))
+    ladder.advance()
+    torch.testing.assert_close(ladder.routes(), torch.tensor([2, 1]))
+    assert ladder.mask()[0].tolist() == [True, True, True, True, True, False, False]
+    # A late finish at level zero and an unfinished tower episode cannot promote either family.
+    ladder.record(routes[0], torch.tensor([1.0, 0.0]), torch.ones(2))
+    ladder.advance()
+    torch.testing.assert_close(ladder.routes(), torch.tensor([2, 1]))

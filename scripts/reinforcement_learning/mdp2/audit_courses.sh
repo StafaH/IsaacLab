@@ -42,8 +42,9 @@ elif [[ ${REPLICATION:-0} == drops ]]; then
     version=paired_drops seed=209 worlds=3136 split=--drops iterations=80 ladder=0,1
     sets=drop@0.45+100:8400-8423,drop@0.58+200:8400-8423
     courses=$(seq -s, 8500 8523),$(seq -s, 8600 8623)
-elif [[ ${REPLICATION:-0} == dev ]]; then
+elif [[ ${REPLICATION:-0} == dev || ${REPLICATION:-0} == scratch ]]; then
     version=unified seed=206 worlds=576 split=--dev
+    if [[ $REPLICATION == scratch ]]; then version=scratch; fi
     courses=$(seq -s, 6400 6403),$(seq -s, 6500 6503)
     if [[ $2 == prepare ]]; then exec bash "$scripts/unified_parkour.sh" "$1" prepare; fi
 fi

@@ -81,3 +81,42 @@ class CourseTransfer:
         self.total.zero_()
         self.count.zero_()
         return result
+
+
+class CourseLadder:
+    """Give each course family a terrain frontier using only trajectories from its training starts.
+
+    Rows in stages index ascending height fractions. Each column is the same route across levels.
+    Full worlds try the current frontier. Practice can preview one harder level. Advance after
+    covering half the waypoints on average, counting only complete episodes at the current level.
+    """
+
+    def __init__(self, stages, tower, eligible):
+        device = stages.device
+        self.stages = stages
+        self.family = tower[stages[-1]].long()
+        self.level = torch.zeros(2, device=device, dtype=torch.long)
+        self.count = torch.zeros(2, 2, device=device)
+        self.eligible = eligible.clone()
+        self.rank = torch.zeros_like(tower, dtype=torch.long)
+        self.group = torch.zeros_like(self.rank)
+        self.rank[stages] = torch.arange(len(stages), device=device)[:, None]
+        self.group[stages] = self.family[None, :]
+        self.columns = torch.arange(stages.shape[1], device=device)
+
+    def routes(self):
+        """Training tasks for the next resets, preserving the family assigned to each world."""
+        return self.stages[self.level[self.family], self.columns]
+
+    def record(self, tasks, ended, progress):
+        """Exclude episodes still in flight from earlier, easier levels."""
+        valid = ended * (self.rank[tasks] == self.level[self.family])
+        self.count.index_add_(1, self.family, torch.stack([valid, progress * valid]))
+
+    def advance(self):
+        episodes, covered = self.count
+        self.level.add_((episodes > 0) & (2 * covered >= episodes)).clamp_max_(len(self.stages) - 1)
+        self.count.zero_()
+
+    def mask(self):
+        return self.eligible & (self.rank <= self.level[self.group] + 1)
