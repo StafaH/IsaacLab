@@ -26,6 +26,31 @@ def crossed_interval(delta: np.ndarray):
     return np.quantile(delta[seed, layout].mean((1, 2)), [0.025, 0.975])
 
 
+def check_method(method: str, config: dict):
+    """Only allow differences in the sampler or the explicitly named control."""
+    rule, _, variant = method.partition("_")
+    if rule not in ("uniform", "progress", "deficit", "transfer") or variant not in (
+        "",
+        "clips",
+        "practice",
+        "shuffled",
+        "goal",
+        "stop",
+    ):
+        raise ValueError(f"Unknown condition {method}")
+    expected = {
+        "allocation": rule,
+        "allocation_role": variant if variant in ("clips", "practice") else "both",
+        "shuffle_allocation": variant == "shuffled",
+        "share": 0.0 if variant == "goal" else 0.25,
+        "quiet_finish": variant == "stop",
+    }
+    for key, value in expected.items():
+        if config.get(key, False if key == "quiet_finish" else None) != value:
+            raise ValueError(f"Incorrect {key} for {method}")
+    return set(expected)
+
+
 def training_settings(path: Path, seed: int):
     """Reject transfers of trained state, held-out exposure or missing training transitions."""
     run = json.loads(path.read_text())
@@ -46,7 +71,7 @@ def training_settings(path: Path, seed: int):
         if steps <= 0 or counts[:, held].any() or counts.sum() != expected or counts[1].sum() != tracked:
             raise ValueError(f"Invalid interaction budget or held-out exposure in {path}")
         previous = row["iteration"]
-    variable = {"allocation", "allocation_role", "shuffle_allocation", "out", "save", "seed"}
+    variable = check_method(path.stem.removesuffix(f"_s{seed}"), config) | {"out", "save", "seed"}
     settings = {key: value for key, value in config.items() if key not in variable}
     return settings, {task for task, seen in zip(run["tasks"], run["seen"], strict=True) if seen}
 
@@ -74,6 +99,9 @@ def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range):
         if (stable < 0).any() or (stable > hits).any() or ends[:, 0].sum() != hits.sum() or ends.sum() != 64:
             raise ValueError(f"Invalid outcome totals for {task} in {path}")
         rows.append([hits.sum() / 64, stable.sum() / 64, hits[0] / 32, hits[1] / 32])
+    # A newer evaluator can measure terminal speed. It never shapes evaluation rewards.
+    if config.pop("quiet_finish", False):
+        raise ValueError(f"Unexpected training reward setting during evaluation in {path}")
     return np.asarray(rows), {k: v for k, v in config.items() if k not in ("load", "out", "course_trace")}
 
 

@@ -18,9 +18,24 @@ from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
 from score_courses import finish_speeds, mixed_losses
+from score_study import check_method
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_control_names_must_match_the_training_recipe():
+    config = dict(allocation="progress", allocation_role="both", shuffle_allocation=False, share=0.25)
+    check_method("progress", config)
+    check_method("progress_goal", dict(config, share=0))
+    check_method("progress_clips", dict(config, allocation_role="clips"))
+    check_method("progress_stop", dict(config, quiet_finish=True))
+    with pytest.raises(ValueError, match="Incorrect share"):
+        check_method("progress_goal", config)
+    with pytest.raises(ValueError, match="Incorrect allocation_role"):
+        check_method("progress_practice", config)
+    with pytest.raises(ValueError, match="Incorrect shuffle_allocation"):
+        check_method("progress_shuffled", config)
 
 
 def test_combined_course_losses_count_only_attempts_reaching_each_leg():

@@ -15,6 +15,15 @@ scripts=$(dirname "$0")
 out=$root/scratch
 if [[ ! -d $out/motions ]]; then bash "$scripts/unified_parkour.sh" "$root" prepare; fi
 methods=(uniform deficit progress transfer)
+# Set CONTROL_SAMPLER to the rule studied. The goal condition reallocates the entire
+# tracking budget to goal practice. All four controls still start from random weights.
+if [[ -n ${CONTROL_SAMPLER:-} ]]; then
+    if [[ ${DESCENT_STUDY:-0} == 1 || ! $CONTROL_SAMPLER =~ ^(progress|transfer)$ ]]; then
+        echo "Use CONTROL_SAMPLER=progress or transfer separately from DESCENT_STUDY" >&2
+        exit 2
+    fi
+    methods=("${CONTROL_SAMPLER}_clips" "${CONTROL_SAMPLER}_practice" "${CONTROL_SAMPLER}_shuffled" "${CONTROL_SAMPLER}_goal")
+fi
 # DESCENT_STUDY=1 crosses the choice of downward references with the sampling of tracking starts.
 if [[ ${DESCENT_STUDY:-0} == 1 ]]; then
     methods=(transfer_original transfer_even transfer_forward transfer_forward_even)
