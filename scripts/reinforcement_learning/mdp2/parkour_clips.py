@@ -12,6 +12,7 @@ proximity, which cannot establish contact loads, dynamic feasibility, or safe la
 
 import argparse
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -75,7 +76,21 @@ def foot_positions(robot, rows):
     return np.stack(feet, axis=1)
 
 
-def inspect_descent(robot, path: Path):
+@dataclass(frozen=True)
+class Descent:
+    """Reference frames in the source CSV and estimated geometry of the first drop."""
+
+    begin: int
+    stop: int
+    landing: int
+    goal: int
+    drop: float
+    clearance: float
+    start_angle: float
+    end_angle: float
+
+
+def measure_descent(robot, path: Path) -> Descent | None:
     """Measure foot clearance, the first lower support surface, and heading relative to the descent direction."""
     from scipy.spatial.transform import Rotation
 
@@ -86,10 +101,10 @@ def inspect_descent(robot, path: Path):
     top = platform["size"][2]
     windows = standing_windows(torch.from_numpy(rows), top, 1 / clip["fps"])
     if not windows or rows[-1, 2] - rows[0, 2] >= 0.2:
-        return
+        return None
     begin, stop = max(windows, key=lambda span: span[1] - span[0])
     if stop - begin < round(0.2 * clip["fps"]):
-        return
+        return None
     feet = foot_positions(robot, rows[begin:])
     surface = np.zeros(feet.shape[:-1])
     for box in boxes:
@@ -102,16 +117,24 @@ def inspect_descent(robot, path: Path):
     # Proximity to a lower surface is an estimate of first touchdown, even if the other foot is still up.
     near = (np.abs(gap) <= 0.04) & (surface < top)
     if not near.any():
-        return
+        return None
     hit = np.where(near)[0][0]
     lower = surface[hit][near[hit]].max()
     direction = rows[-1, :2] - rows[begin, :2]
     forward = Rotation.from_quat(rows[[begin, -1], 3:7]).apply([1, 0, 0])[:, :2]
     cosine = (forward @ direction) / (np.linalg.norm(forward, axis=1) * np.linalg.norm(direction))
     start, end = np.degrees(np.arccos(cosine.clip(-1, 1)))
+    return Descent(begin, stop, begin + int(hit), len(rows) - 1, top - lower, np.median(stance), start, end)
+
+
+def inspect_descent(robot, path: Path):
+    """Print the measurements for a motion that includes a step down."""
+    d = measure_descent(robot, path)
+    if d is None:
+        return
     print(
-        f"{path.stem:18} {begin:5} {stop:5} {begin + hit:5} {100 * (top - lower):8.1f}"
-        f" {100 * np.median(stance):8.1f} {start:9.1f} {end:8.1f}"
+        f"{path.stem:18} {d.begin:5} {d.stop:5} {d.landing:5} {100 * d.drop:8.1f}"
+        f" {100 * d.clearance:8.1f} {d.start_angle:9.1f} {d.end_angle:8.1f}"
     )
 
 

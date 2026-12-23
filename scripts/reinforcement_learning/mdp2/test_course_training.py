@@ -20,12 +20,38 @@ from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
 from make_course_walks import walk_window
+from parkour_clips import Descent
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
+from score_practice import curriculum, descent_starts
 from score_soles import penetration
 from score_study import check_method, verify_matching
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_reset_lead_counts_only_frames_strictly_before_landing_and_outside_grace():
+    motion = Descent(begin=12, stop=14, landing=16, goal=18, drop=0.5, clearance=0, start_angle=0, end_angle=0)
+    history = [
+        {"down_tracking_starts": {"down": [1, 0, 2, 1, 3, 0]}},
+        {"down_tracking_starts": {"down": [0, 1, 0, 0, 0, 1]}},
+    ]
+    stats = descent_starts(history, "down", motion, grace=2)
+    assert stats == {"drop_m": 0.5, "total": 9, "during_stand": 2, "before_landing": 5, "lead_exceeds_grace": 2}
+    assert descent_starts(history, "down", motion, grace=10)["lead_exceeds_grace"] == 0
+
+
+def test_curriculum_preserves_censored_families_and_distinguishes_flat_coverage_from_promotion():
+    config = {"course_offsets": "10000,0", "log_interval": 100, "interval": 100, "steps": 10, "num_envs": 64}
+    history = [
+        {"iteration": 100, "terrain_levels": [0, 0], "full/progress": [0.5, 0.2], "full/episodes": [2, 4]},
+        {"iteration": 200, "terrain_levels": [1, 0], "full/progress": [0.1, 0.4], "full/episodes": [3, 4]},
+    ]
+    stats = curriculum({"args": config, "history": history})
+    assert stats["flat_half_coverage"] == [100, None]
+    assert stats["first_block_at_full_height"] == [200, None]
+    assert stats["updates_observed"] == 200
+    assert stats["training_steps_per_update"] == 640
 
 
 def test_sustained_penetration_requires_the_same_sphere_inside_a_face_after_grace():
