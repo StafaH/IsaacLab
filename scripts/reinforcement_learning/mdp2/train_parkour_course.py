@@ -37,6 +37,7 @@ from course_outcomes import (
     FinishMotion,
     completed_goal,
     link_linear_velocity,
+    set_drop_targets,
     stillness,
 )
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
@@ -325,6 +326,7 @@ parser.add_argument("--contact_regions", action="store_true", help="Separate uns
 parser.add_argument(
     "--drop_audit", action="store_true", help="Record ankle crossings and lower support on one-box drops"
 )
+parser.add_argument("--drop_distance", type=float, help="Place the one-box goal this far beyond the far edge [m]")
 parser.add_argument(
     "--drop_probe",
     choices=("matched", "clear"),
@@ -355,6 +357,10 @@ if args.course_trace and not (args.frozen and args.first_episode):
     parser.error("Course traces require a frozen first-episode evaluation")
 if args.drop_audit and not (args.frozen and args.first_episode and args.ladder == "0,1"):
     parser.error("A drop audit requires frozen first episodes from the floor and the box")
+if args.drop_distance is not None and not (
+    args.drop_audit and args.deadline == "total" and 0 < args.drop_distance < math.inf and not args.lead_in
+):
+    parser.error("Varying the landing distance requires a positive distance and the original total-clock drop audit")
 if args.drop_probe and not (
     args.drop_audit and args.deadline == "segment" and args.actor == "full" and not args.lead_in
 ):
@@ -690,6 +696,23 @@ if args.teacher_log:
 # is the waypoint, or WMAX for the displaced first. Each keeps its last outcomes, whether the world finished the
 # course; a start without any counts as one at the target success, so that each is tried early on.
 course_tasks = (stride > 0).nonzero().flatten()
+if args.drop_audit:
+    # Geometry in tile coordinates. The forward axis of each drop box points toward its landing.
+    geometry = zeros(TASKS, 5)
+    for i in course_tasks.tolist():
+        clip, level, _ = names[i].split()
+        with open(os.path.join(MOTIONS_DIR, f"{clip}_{level}.json")) as file:
+            layout = json.load(file)
+        if layout["course"]["waypoints"] != 3 or len(layout["boxes"]) != 2:
+            parser.error("A drop audit requires a single box on a slab")
+        slab, box = layout["boxes"]
+        direction = torch.tensor([math.cos(box["yaw"]), math.sin(box["yaw"])], device=DEVICE)
+        geometry[i, :2] = torch.tensor(box["centre"][:2], device=DEVICE) + 0.5 * box["size"][0] * direction
+        geometry[i, 2] = slab["centre"][2] + 0.5 * slab["size"][2]
+        geometry[i, 3:] = direction
+    if args.drop_distance is not None:
+        # Change only the commanded final XY before reset and before building the hold observer.
+        set_drop_targets(root_pose, tasks[course_tasks, 2], geometry[course_tasks], args.drop_distance)
 WMAX = int(WAYPOINTS[course_tasks].max().item()) if len(course_tasks) else 1
 slots = torch.arange(WMAX + 1, device=DEVICE)
 sgs_valid = ((slots[None] < WAYPOINTS[course_tasks, None]) | (slots[None] == WMAX)) & seen[course_tasks, None]
@@ -1315,19 +1338,6 @@ if args.course_trace:
     trace_flags = torch.zeros(replicas, len(terminations), dtype=torch.bool, device=DEVICE)
     trace_frames = []
 if args.drop_audit:
-    # Geometry in tile coordinates. The forward axis of each drop box points toward its landing.
-    geometry = zeros(TASKS, 5)
-    for i in course_tasks.tolist():
-        clip, level, _ = names[i].split()
-        with open(os.path.join(MOTIONS_DIR, f"{clip}_{level}.json")) as file:
-            layout = json.load(file)
-        if layout["course"]["waypoints"] != 3 or len(layout["boxes"]) != 2:
-            parser.error("A drop audit requires a single box on a slab")
-        slab, box = layout["boxes"]
-        direction = torch.tensor([math.cos(box["yaw"]), math.sin(box["yaw"])], device=DEVICE)
-        geometry[i, :2] = torch.tensor(box["centre"][:2], device=DEVICE) + 0.5 * box["size"][0] * direction
-        geometry[i, 2] = slab["centre"][2] + 0.5 * slab["size"][2]
-        geometry[i, 3:] = direction
     boundary = geometry[eval_task, :3] + tile_origin[tasks[eval_task, 0]]
     drops = DropHistory(boundary[:, :2], geometry[eval_task, 3:], boundary[:, 2])
     drop_counts = zeros(TASKS, RUNGS, 2)

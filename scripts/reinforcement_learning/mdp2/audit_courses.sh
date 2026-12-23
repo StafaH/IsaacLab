@@ -45,6 +45,7 @@ elif [[ ${REPLICATION:-0} == drops ]]; then
     # The same approach, box footprint and landing at two heights. Start on the floor or on top.
     version=paired_drops seed=209 worlds=3136 split=--drops iterations=80 ladder=0,1
     audit=(--drop_audit)
+    if [[ -n ${DROP_DISTANCE:-} ]]; then audit+=(--drop_distance "$DROP_DISTANCE"); fi
     # Auxiliary diagnostics. Renew the 12 s clock on arrival, optionally clearing the two
     # sources of action memory for the first command on top. Preserve the original drop test.
     if [[ -n ${DROP_PROBE:-} ]]; then

@@ -241,8 +241,8 @@ def score_descent_study(paths: list[Path]):
         training = json.loads(path.with_name(path.name.removesuffix(".drops.json") + ".json").read_text())
         config = training["args"].copy()
         audit, results = score_drops(path)
-        if audit.get("drop_probe"):
-            raise ValueError("The clip study requires original total deadlines without action interventions")
+        if audit.get("drop_probe") or audit.get("drop_distance") is not None:
+            raise ValueError("The clip study requires the original drop targets, actions and deadlines")
         if not config["save"] or Path(config.pop("save")).name != Path(audit.pop("load")).name:
             raise ValueError(f"Unmatched training and evaluation checkpoints in {path}")
         if training["history"][-1]["iteration"] != config["iterations"]:

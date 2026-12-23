@@ -23,6 +23,7 @@ from course_outcomes import (
     FinishMotion,
     completed_goal,
     link_linear_velocity,
+    set_drop_targets,
     stillness,
 )
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
@@ -36,6 +37,19 @@ from score_study import check_method, hold_rates, verify_matching
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_rotated_drop_targets_preserve_other_poses_and_facing():
+    poses = torch.arange(28, dtype=torch.float32).reshape(4, 7)
+    goals = torch.tensor([1, 3])
+    geometry = torch.tensor([[1.0, 2.0, 0.1, 0.0, 1.0], [2.0, 0.0, 0.1, -0.8, 0.6]])
+    poses[goals, :2] = torch.tensor([[1.0, 2.9], [1.28, 0.54]])
+    expected = poses.clone()
+    expected[goals, :2] = torch.tensor([[1.0, 2.11], [1.912, 0.066]])
+    set_drop_targets(poses, goals, geometry, 0.11)
+    torch.testing.assert_close(poses, expected)
+    with pytest.raises(ValueError, match="90 cm"):
+        set_drop_targets(poses, goals, geometry, 0.52)
 
 
 def test_lost_holds_include_all_starts_in_the_denominator_and_respect_paired_outcomes():

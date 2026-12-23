@@ -66,7 +66,7 @@ def training_settings(path: Path, seed: int):
     config = run["args"]
     if config["seed"] != seed or config["frozen"] or not config["course_offsets"]:
         raise ValueError(f"Expected training seed {seed} with the terrain curriculum in {path}")
-    if config.pop("drop_probe", None) is not None:
+    if config.pop("drop_probe", None) is not None or config.pop("drop_distance", None) is not None:
         raise ValueError(f"Unexpected drop probe during training in {path}")
     if config.pop("contact_regions", False):
         raise ValueError(f"Unexpected contact diagnostic during training in {path}")
@@ -175,7 +175,7 @@ def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range, 
         if with_holds:
             rows[-1].extend(hold_rates(row, i, hits, stable))
     # The standard evaluation never intervenes on the initial state, controller or reward.
-    if config.pop("drop_probe", None) is not None:
+    if config.pop("drop_probe", None) is not None or config.pop("drop_distance", None) is not None:
         raise ValueError(f"Unexpected drop probe during evaluation in {path}")
     if config.pop("contact_regions", False):
         raise ValueError(f"Use standard evaluations for the main comparison in {path}")

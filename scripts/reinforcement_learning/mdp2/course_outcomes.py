@@ -123,6 +123,14 @@ class FinishHistory:
         return stable
 
 
+def set_drop_targets(poses, goals, geometry, distance):
+    """Move only the landing targets along the rotated box normals, retaining height and heading."""
+    edge, forward = geometry[:, :2], geometry[:, 3:]
+    if not torch.allclose(poses[goals, :2], edge + 0.9 * forward, atol=1.0e-5):
+        raise ValueError("Expected the original one-box target 90 cm beyond each far edge")
+    poses[goals, :2] = edge + distance * forward
+
+
 class DropHistory:
     """Pre-terminal milestones on the far side of the single box in a matched drop test."""
 
