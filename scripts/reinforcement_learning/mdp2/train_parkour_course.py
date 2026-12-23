@@ -80,7 +80,7 @@ parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--iterations", type=int, default=4000)
 parser.add_argument("--share", type=float, default=0.5, help="Share of the training worlds that track a clip")
 parser.add_argument("--schedule", default="fixed", choices=["fixed", "two_stage", "progress", "credit", "deficit"])
-parser.add_argument("--replay_allocation", help="Replay a different seed's joint allocation log, without feedback")
+parser.add_argument("--replay_allocation", help="Replay another seed's task sampling probabilities")
 parser.add_argument("--switch", type=int, default=500, help="Iteration at which two_stage starts the goal worlds")
 parser.add_argument("--interval", type=int, default=100, help="Iterations between changes of the share")
 parser.add_argument("--delta", type=float, default=0.15, help="Distance of the shares of the two trial learners")
@@ -92,6 +92,12 @@ parser.add_argument(
     default="uniform",
     choices=["uniform", "deficit", "progress", "transfer"],
     help="Sampling rule for practice tasks",
+)
+parser.add_argument(
+    "--allocation_role",
+    choices=["both", "clips", "practice"],
+    default="both",
+    help="Adapt task sampling in these training worlds and keep the other role uniform",
 )
 parser.add_argument("--full_courses", default="", help="Training course IDs for fixed full runs from waypoint zero")
 parser.add_argument("--smooth", type=float, default=0.5, help="Weight of the last trial in the success of a task")
@@ -296,9 +302,10 @@ parser.add_argument("--finisher", help="Frozen balance policy to blend in after 
 args = parser.parse_args()
 if args.allocation == "transfer" and not args.full_courses:
     parser.error("Transfer allocation requires --full_courses")
+if args.allocation_role != "both" and (not args.full_courses or args.allocation == "uniform"):
+    parser.error("A single-role ablation requires full courses and an adaptive sampler")
 if args.full_courses and (
     args.schedule != "fixed"
-    or args.replay_allocation
     or args.late_clips
     or args.tracker
     or args.distill
@@ -661,18 +668,28 @@ if args.replay_allocation:
     with open(args.replay_allocation) as file:
         donor = json.load(file)
     config = donor["args"]
-    if (args.schedule, args.allocation, args.starts) != ("fixed", "uniform", "uniform") or args.late_clips:
+    if (args.schedule, args.allocation) != ("fixed", "uniform") or args.late_clips:
         parser.error("Replay requires fixed, uniform sampling without a late curriculum")
     if config["seed"] == args.seed or donor["tasks"] != names or donor["seen"] != seen.tolist():
         parser.error("Replay requires another seed with identical tasks and train split")
-    if config["schedule"] != "deficit" or config["allocation"] != "deficit" or config["starts"] != "uniform":
+    keys = ["num_envs", "steps", "iterations", "interval", "log_interval", "starts"]
+    if full_count:
+        # Replay task selection only. All methods still adapt their own waypoint starts.
+        if config["schedule"] != "fixed" or config["allocation"] not in ("transfer", "deficit", "progress"):
+            parser.error("Full-course replay requires a donor with adaptive task probabilities and fixed roles")
+        if config.get("allocation_role", "both") != "both":
+            parser.error("Replay requires a donor that adapted both roles")
+        keys.extend(["full_courses", "share", "transition_weight", "recovery_credit", "load", "teacher"])
+    elif args.starts != "uniform" or config["schedule"] != "deficit" or config["allocation"] != "deficit":
         parser.error("Replay requires a joint deficit run with uniform starts")
-    for key in ("num_envs", "steps", "iterations", "interval", "log_interval"):
+    for key in keys:
         if config[key] != getattr(args, key):
             parser.error(f"Mismatched replay setting {key}")
     if args.interval != args.log_interval or args.iterations % args.interval:
         parser.error("Replay needs one complete log row per allocation interval")
     for row in donor["history"]:
+        if full_count and not math.isclose(row["share"], args.share, abs_tol=1e-6):
+            parser.error("A replay donor changed the fixed tracking share")
         replay_weights = torch.tensor(row["task_shares"], device=DEVICE)
         if (
             replay_weights.shape != task_shares.shape
@@ -683,7 +700,7 @@ if args.replay_allocation:
         if not torch.allclose(replay_weights.sum(1), torch.ones(2, device=DEVICE)) or not 0 <= row["share"] <= 1:
             parser.error("Invalid replay probabilities")
         replay[row["iteration"] - args.interval] = (row["share"], replay_weights)
-    if sorted(replay) != list(range(0, args.iterations, args.interval)):
+    if len(replay) != len(donor["history"]) or sorted(replay) != list(range(0, args.iterations, args.interval)):
         parser.error("Incomplete replay history")
     shares.fill_(replay[0][0])
     task_shares.copy_(replay[0][1])
@@ -1429,7 +1446,8 @@ def schedule(k):
         if k in replay:
             shares.fill_(replay[k][0])
             task_shares.copy_(replay[k][1])
-        return
+        if not full_count:
+            return
     if args.schedule == "two_stage":
         shares.fill_(1.0 if k < args.switch else args.share)
     if k % args.interval:
@@ -1527,6 +1545,9 @@ def schedule(k):
                 "base": base,
             }
         )
+    if args.allocation_role != "both":
+        fixed = 0 if args.allocation_role == "clips" else 1
+        task_shares[fixed].copy_(kind_seen[fixed].float() / kind_seen[fixed].sum())
     for value in trial.values():
         value.zero_()
 

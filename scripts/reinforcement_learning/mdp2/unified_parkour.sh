@@ -48,9 +48,24 @@ seed=$3
 credit=${4:-all}
 prefix=$out/${method}_s$seed
 if [[ $credit != all ]]; then prefix=$out/${credit}_${method}_s$seed; fi
-case "$method" in
-    uniform|transfer|progress) opts=(--allocation "$method") ;;
+# For an adaptive method, suffix _clips or _practice to adapt only that role, _goal to
+# replace tracking with goal practice, or _replay to use task draws from another seed.
+sampler=${method%_*}
+share=0.07
+case "$sampler" in
+    uniform|transfer|progress) opts=(--allocation "$sampler") ;;
     deficit) opts=(--allocation deficit --gate --teacher_log "$root/v15/t_mix_lv_cx_frozen.json") ;;
+    *) exit 2 ;;
+esac
+case "$method" in
+    "$sampler") ;;
+    *_clips|*_practice) opts+=(--allocation_role "${method##*_}") ;;
+    *_goal) share=0 ;;
+    *_replay)
+        donor=$out/${sampler}_s${DONOR_SEED:?}.json
+        if [[ $credit != all ]]; then donor=$out/${credit}_${sampler}_s${DONOR_SEED}.json; fi
+        opts=(--replay_allocation "$donor")
+        ;;
     *) exit 2 ;;
 esac
 courses=$(seq -s, 6000 6015),$(seq -s, 6100 6115),$practice,$dev
@@ -61,7 +76,7 @@ uv run --no-sync python "$scripts/train_parkour_course.py" \
     --gains stiff --residual_rad 0.5 --ema 0.5 --damping 0.1 --hidden 512 256 128 --actor full --root_height world \
     --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --hard 1 --impact_limit 1500 --contact_grace 10 \
     --clips 0,5,22,23 --levels 0.8 --goals up,down --down_clips 0,5 --down_start top \
-    --courses "$courses" --holdout_clips "$dev" --full_courses "$full" --share 0.07 \
+    --courses "$courses" --holdout_clips "$dev" --full_courses "$full" --share "$share" \
     --segment 12 --deadline segment --action_rate 0.1 --power 0.3 --starts frontier --transition_weight 3 \
     --failed 0.75 --progress 5 --foot_clearance 12 --upright 3 --hold 6 --landing 4 --recovery_steps 10 \
     --recovery_credit "$credit" --kl_decay "${KL_DECAY:-0.5,0.75}" \
