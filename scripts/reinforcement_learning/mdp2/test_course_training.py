@@ -20,10 +20,25 @@ from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
+from score_soles import penetration
 from score_study import check_method, verify_matching
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_sustained_penetration_requires_the_same_sphere_inside_a_face_after_grace():
+    box = {"centre": [2, 3, 0.25], "size": [1, 2, 0.5], "yaw": np.pi / 2}
+    feet = np.tile([2.8, 3.0, 0.5], (28, 2, 1))
+    feet[:13, 0, 2] -= 0.03
+    feet[14:17, 0, 2] -= 0.03
+    feet[17:19, 1, 2] -= 0.03
+    feet[19:21, 0, 2] -= 0.03
+    # Moving beside the platform with the foot below its top is valid.
+    feet[21:] = [2.99, 3.0, 0.0]
+    deep, sustained = penetration(feet, [box])
+    assert np.flatnonzero(deep).tolist() == [11, 12, 14, 15, 16, 17, 18, 19]
+    assert np.flatnonzero(sustained).tolist() == [15]
 
 
 def test_solid_boxes_use_each_origin_once_and_keep_the_recorded_layout(tmp_path):
