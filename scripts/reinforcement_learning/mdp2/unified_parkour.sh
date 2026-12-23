@@ -4,7 +4,8 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-# One student from random initialization. First run RUN_ROOT prepare, then RUN_ROOT METHOD SEED.
+# First run RUN_ROOT prepare, then RUN_ROOT METHOD SEED. Default to a fresh student.
+# Set PARKOUR_INIT to a shared full-actor checkpoint to compare adaptation from the same prior.
 # The run root supplies the frozen clip tracker in v15 and motion files in v20/motions.
 set -euo pipefail
 root=$1 method=$2
@@ -14,7 +15,7 @@ export PARKOUR_MOTIONS=$out/motions PARKOUR_TILE=24 PARKOUR_SIM_DT=0.0083333333 
 mkdir -p "$out"
 
 # Independent seeds for full training, single boxes, practice and development. All difficulties
-# are present from the first update. No intermediate policy, course teacher or height schedule.
+# are present from the first update. The clip tracker provides the only training labels.
 full=$(seq -s, 6000 6007),$(seq -s, 6100 6107)
 practice=$(seq -s, 6200 6215)
 dev=$(seq -s, 6400 6403),$(seq -s, 6500 6503)
@@ -36,6 +37,13 @@ fi
 : "${PARKOUR_ROBOT_USD:?}"
 # Optional recovery ablation. Compare equal prefixes of the 12,000-update schedule with
 # UPDATES=6000 KL_DECAY=1,1.5 bash unified_parkour.sh RUN_ROOT METHOD SEED placement (or waypoint).
+optimizer=(--lr 0.001 --max_lr 0.002 --kl 0.12)
+if [[ -n ${PARKOUR_INIT:-} ]]; then
+    # Use the same settings as course_curriculum.sh when loading a walker.
+    optimizer=(--load "$PARKOUR_INIT" --lr 0.0002 --max_lr 0.0005 --kl 0.04)
+    out=$out/finetune
+    mkdir -p "$out"
+fi
 seed=$3
 credit=${4:-all}
 prefix=$out/${method}_s$seed
@@ -58,6 +66,6 @@ uv run --no-sync python "$scripts/train_parkour_course.py" \
     --failed 0.75 --progress 5 --foot_clearance 12 --upright 3 --hold 6 --landing 4 --recovery_steps 10 \
     --recovery_credit "$credit" --kl_decay "${KL_DECAY:-0.5,0.75}" \
     --teacher "$root/v15/teacher_t_mix_lv_cx.pt" --teacher_world_height \
-    --lr 0.001 --max_lr 0.002 --kl 0.12 --kl_final 0.03 --seed "$seed" --num_envs "${WORLDS:-4096}" \
+    "${optimizer[@]}" --kl_final 0.03 --seed "$seed" --num_envs "${WORLDS:-4096}" \
     --eval_envs "$eval_worlds" --iterations "${UPDATES:-12000}" --interval "${INTERVAL:-100}" \
     --log_interval "${INTERVAL:-100}" --save "$prefix.pt" --snapshot_interval 2000 --out "$prefix.json" "${opts[@]}"

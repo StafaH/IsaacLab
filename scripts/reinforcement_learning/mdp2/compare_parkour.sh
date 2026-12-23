@@ -5,7 +5,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 # Compare all four samplers on separate devices. Usage: compare_parkour.sh RUN_ROOT [SEED...]
-# Uses the same frozen clip teacher and training budget. Score only development layouts here.
+# Use identical budgets, clip teacher, and optional PARKOUR_INIT. MIXED=1 also scores continuous
+# courses after training. Prepare their geometry once with REPLICATION=mixed audit_courses.sh RUN_ROOT prepare.
 set -euo pipefail
 root=$1
 shift
@@ -13,6 +14,10 @@ if [[ $# == 0 ]]; then set -- 180; fi
 scripts=$(dirname "$0")
 out=$root/unified
 if [[ ! -d $out/motions ]]; then bash "$scripts/unified_parkour.sh" "$root" prepare; fi
+if [[ -n ${PARKOUR_INIT:-} ]]; then
+    out=$out/finetune
+    mkdir -p "$out"
+fi
 for seed in "$@"; do
     for method in uniform deficit progress transfer; do
         if [[ -e ${out}/${method}_s${seed}.log ]]; then
@@ -30,6 +35,9 @@ run_method() {
         prefix=$out/${method}_s$seed
         bash "$scripts/unified_parkour.sh" "$root" "$method" "$seed" >"$prefix.log" 2>&1
         REPLICATION=dev bash "$scripts/audit_courses.sh" "$root" "$prefix.pt" "$prefix.dev.json" >"$prefix.dev.log" 2>&1
+        if [[ ${MIXED:-0} == 1 ]]; then
+            REPLICATION=mixed bash "$scripts/audit_courses.sh" "$root" "$prefix.pt" "$prefix.mixed.json" >"$prefix.mixed.log" 2>&1
+        fi
     done
 }
 
@@ -44,4 +52,7 @@ for job in "${jobs[@]}"; do wait "$job" || status=1; done
 if ((status)); then exit 1; fi
 for seed in "$@"; do
     uv run --no-sync python "$scripts/score_courses.py" --dev "$out/"{uniform,deficit,progress,transfer}"_s$seed.dev.json"
+    if [[ ${MIXED:-0} == 1 ]]; then
+        uv run --no-sync python "$scripts/score_courses.py" --mixed "$out/"{uniform,deficit,progress,transfer}"_s$seed.mixed.json"
+    fi
 done
