@@ -16,6 +16,8 @@ Use e.g. ``lines@0.25+800:60-62`` to generate routes 860-862 using the same hori
 landing points as 60-62 with a quarter of their relief above the slab. A factor of zero removes the boxes.
 Keep all variants of a given seed in the same split.
 A maximum step caps each individual rise on unscaled layouts for matched height diagnostics.
+For one-box diagnostics, use e.g. ``drop@0.45+100:8400-8423,drop@0.58+200:8400-8423``.
+For this family alone the number after @ is the fixed step height above the slab in metres.
 
 Links every file of the first folder into the second, then adds, at the levels 0.6 to 1.2:
 
@@ -98,7 +100,7 @@ def fits(course, half):
     return all(np.hypot(*row[:2]) <= half - 0.3 - 1.5 for row in poses)
 
 
-def line(rng, level, floor, top, half, scale, count=5, near=(1.2, 2.0)):
+def line(rng, level, floor, top, half, scale, count=5, near=(1.2, 2.0), fixed_step=None):
     """``count`` boxes in a row: onto each and down its far side, the way turning by up to 20 degrees at each. The
     near face of each box lies ``near`` [m] ahead of the pose before it."""
     heading = rng.uniform(-0.2, 0.2)
@@ -109,7 +111,7 @@ def line(rng, level, floor, top, half, scale, count=5, near=(1.2, 2.0)):
         ahead = rotate([1.0, 0.0], heading)
         depth, width = rng.uniform(0.7, 2.4), rng.uniform(1.4, 2.2)
         height = STEP * float(level) * rng.uniform(0.6, 1.0)
-        height = SLAB + scale * (height - SLAB)
+        height = SLAB + (scale * (height - SLAB) if fixed_step is None else fixed_step)
         if max_step is not None:
             height = SLAB + min(max_step, height - SLAB)
         # The near face 1.2 to 2.0 m ahead, so that faces are 2 to 3 m apart with the landing in front of the last.
@@ -214,6 +216,8 @@ for part in (sys.argv[4] if len(sys.argv) > 4 else "lines:60-69,towers:70-79").s
             raise ValueError("Use either a height factor or a maximum step")
         if not 0 <= scale <= 1 or offset <= 0:
             raise ValueError("Expected a height factor in [0, 1] and a positive course number offset")
+    if kind == "drop" and (not variant or not scale or max_step is not None):
+        raise ValueError("A drop requires a positive fixed step and no height cap")
     sets.append((kind, range(low + offset, high + offset + 1), scale, offset))
 numbers_used = set()
 for _, numbers, _, _ in sets:
@@ -248,6 +252,7 @@ for level in LEVELS:
                 "mixed": mixed,
                 "lines20": lambda *a: line(*a, count=20),
                 "lines1": lambda *a: line(*a, count=1),
+                "drop": lambda *a: line(*a, count=1, fixed_step=a[-1]),
                 "lines2": lambda *a: line(*a, count=2),
                 "lines1near": lambda *a: line(*a, count=1, near=(0.4, 0.6)),
             }[kind]

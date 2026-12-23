@@ -51,6 +51,39 @@ def score(path: Path, first: int, size: int):
     return data["tasks"], data["seen"], args, rates
 
 
+def score_drops(path: Path):
+    """Compare identical one-box layouts at two heights, separating ascent from descent."""
+    data = json.loads(path.read_text())
+    args = data["args"]
+    if not (args["frozen"] and args["first_episode"] and args["ladder"] == "0,1" and len(data["history"]) == 1):
+        raise ValueError(f"{path} requires frozen first episodes from the floor and box")
+    if args["deadline"] != "total" or args["segment"] != 12 or args["levels"] != "0.8":
+        raise ValueError(f"{path} requires level 0.8 and 12 seconds per leg with a total deadline")
+    row = data["history"][0]
+    expected, remainder = divmod(args["eval_envs"], 2 * len(data["tasks"]))
+    if remainder or not expected:
+        raise ValueError(f"Unbalanced evaluation in {path}")
+    for first, height in ((8500, 45), (8600, 58)):
+        results = []
+        for number in range(first, first + 24):
+            i = data["tasks"].index(f"climb_{number} z0.8 course")
+            if data["seen"][i] or row["eval/episodes"][i] != [expected, expected, 0, 0, 0]:
+                raise ValueError(f"Incomplete or trained layout {number} in {path}")
+            ends = np.asarray(data["ends"][i], dtype=int)
+            floor, top = np.rint(np.array(row["eval/tasks"][i][:2]) * expected).astype(int)
+            # Only the floor starters can fail before the box. Success requires holding through the deadline.
+            ascended = expected - ends[0, 1:].sum()
+            if ends.sum() != 2 * expected or ends[:, 0].sum() != floor + top or not 0 <= floor <= ascended:
+                raise ValueError(f"Inconsistent leg totals on layout {number} in {path}")
+            results.append((ascended, floor, top))
+        ascended, floor, top = np.sum(results, axis=0)
+        total = expected * len(results)
+        print(
+            f"{path.stem} {height} cm: reached top {ascended}/{total}, finished from floor {floor}/{total},"
+            f" finished after arrival {floor}/{ascended}, finished from standing on top {top}/{total}"
+        )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", type=Path, nargs="+")
@@ -61,7 +94,12 @@ if __name__ == "__main__":
     split.add_argument("--unified", action="store_true", help="Use the new one-stage confirmation split")
     split.add_argument("--dev", action="store_true", help="Use the one-stage development split")
     split.add_argument("--mixed", action="store_true", help="Use continuous crossings followed by a tower")
+    split.add_argument("--drops", action="store_true", help="Matched single-box heights and starts")
     options = parser.parse_args()
+    if options.drops:
+        for report in options.reports:
+            score_drops(report)
+        raise SystemExit(0)
     start, count = (560, 8) if options.audit else (460, 4)
     tower_start = start + 10
     if options.replication:

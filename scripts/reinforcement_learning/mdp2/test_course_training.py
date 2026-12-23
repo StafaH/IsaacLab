@@ -80,8 +80,9 @@ def test_tournament_excludes_held_out_winner_and_splits_ties():
     torch.testing.assert_close(tournament(scores, eligible), torch.tensor([[1.0, 4.0, 4.0, 0.0]]) / 9)
 
 
-def test_tower_leaves_room_for_perturbed_start(tmp_path, monkeypatch):
-    """A U-turn used to put the fourth platform around the initial pose on the floor."""
+@pytest.fixture
+def courses(tmp_path, monkeypatch):
+    """Generate courses from standing poses at floor and platform level."""
     source, out = tmp_path / "source", tmp_path / "courses"
     source.mkdir()
     poses = np.zeros((148, 7))
@@ -92,11 +93,40 @@ def test_tower_leaves_room_for_perturbed_start(tmp_path, monkeypatch):
         np.savetxt(source / f"{stem}.csv", poses, delimiter=",")
         (source / f"{stem}.json").write_text(json.dumps({"fps": 30, "boxes": [{"size": [2, 2, 0.84]}]}))
     generator = Path(__file__).with_name("make_long_courses.py")
-    monkeypatch.setattr(sys, "argv", [str(generator), str(source), str(out), "24", "towers:4115-4115"])
-    runpy.run_path(str(generator))
+
+    def generate(sets):
+        monkeypatch.setattr(sys, "argv", [str(generator), str(source), str(out), "24", sets])
+        runpy.run_path(str(generator))
+        return out
+
+    return generate
+
+
+def test_tower_leaves_room_for_perturbed_start(courses):
+    """A U-turn used to put the fourth platform around the initial pose on the floor."""
+    out = courses("towers:4115-4115")
     start = np.loadtxt(out / "climb_4115_z0.8.csv", delimiter=",")[0, :2]
     platforms = json.loads((out / "climb_4115_z0.8.json").read_text())["boxes"][1:]
     assert len(platforms) == 4
     for box in platforms:
         gap = np.abs(start - box["centre"][:2]) - np.asarray(box["size"][:2]) / 2
         assert gap.max() > 0.5
+
+
+def test_matched_drop_changes_only_the_box_height_and_top_pose(courses):
+    out = courses("drop@0.45+100:8400-8400,drop@0.58+200:8400-8400")
+    starts = []
+    for number, height in ((8500, 0.45), (8600, 0.58)):
+        data = json.loads((out / f"climb_{number}_z0.8.json").read_text())
+        floor, box = data["boxes"]
+        assert box["size"][2] - floor["size"][2] == pytest.approx(height)
+        course = data["course"]
+        frames = np.loadtxt(out / f"climb_{number}_z0.8.csv", delimiter=",")
+        start, top, finish = frames[course["first"] :: course["stride"]]
+        top[2] -= height
+        starts.append((box, np.stack((start, top, finish))))
+    (low, first), (high, second) = starts
+    np.testing.assert_allclose(first, second)
+    assert low["centre"][:2] == high["centre"][:2]
+    assert low["size"][:2] == high["size"][:2]
+    assert low["yaw"] == high["yaw"]
