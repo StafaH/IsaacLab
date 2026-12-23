@@ -46,7 +46,7 @@ STRIDE = 5
 LEVELS = ("0.6", "0.7", "0.8", "0.9", "1.0", "1.1", "1.2")
 STEP = 0.838  # The box of climb_26 at level 1.0 [m].
 CELL = 2.0  # The top of a box of a tower [m].
-SLAB = 0.074  # The floor slab of the clips [m].
+SLAB = 0.074  # The floor slab of generated courses [m].
 GOAL_FRAME = 147  # climb_26's goal frame, on its box.
 
 
@@ -241,7 +241,9 @@ for level in LEVELS:
     lift = max(b["size"][2] for b in clip["boxes"] if b["size"][0] < 3.0)
     # The two standing poses, with the root height over the surface that they stand on.
     floor, top = rows[0].copy(), rows[GOAL_FRAME].copy()
-    floor[2] -= SLAB
+    # The source slab scales with the clip. Subtracting the fixed course slab instead
+    # puts the feet below the new surface on low levels, including at the initial reset.
+    floor[2] -= max((b["size"][2] for b in clip["boxes"] if min(b["size"][:2]) >= 3.0), default=0.0)
     top[2] -= lift
     for kind, numbers, scale, offset in sets:
         for number in numbers:

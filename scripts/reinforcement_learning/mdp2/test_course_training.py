@@ -103,7 +103,8 @@ def courses(tmp_path, monkeypatch):
     for level in ("0.6", "0.7", "0.8", "0.9", "1.0", "1.1", "1.2"):
         stem = f"climb_26_z{level}"
         np.savetxt(source / f"{stem}.csv", poses, delimiter=",")
-        (source / f"{stem}.json").write_text(json.dumps({"fps": 30, "boxes": [{"size": [2, 2, 0.84]}]}))
+        boxes = [{"size": [2, 2, 0.84]}, {"size": [4, 4, 0.06]}]
+        (source / f"{stem}.json").write_text(json.dumps({"fps": 30, "boxes": boxes}))
     generator = Path(__file__).with_name("make_long_courses.py")
 
     def generate(sets):
@@ -112,6 +113,17 @@ def courses(tmp_path, monkeypatch):
         return out
 
     return generate
+
+
+def test_course_preserves_stance_height_above_each_surface(courses):
+    """The source clip and course have different floor thicknesses."""
+    out = courses("lines1:6400-6400")
+    data = json.loads((out / "climb_6400_z0.8.json").read_text())
+    slab, box = [b["size"][2] for b in data["boxes"]]
+    course = data["course"]
+    frames = np.loadtxt(out / "climb_6400_z0.8.csv", delimiter=",")
+    height = frames[course["first"] :: course["stride"], 2]
+    np.testing.assert_allclose(height - [slab, box, slab], [0.78, 0.76, 0.78], atol=1.0e-6)
 
 
 def test_tower_leaves_room_for_perturbed_start(courses):
