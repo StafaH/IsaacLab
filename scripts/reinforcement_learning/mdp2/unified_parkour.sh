@@ -76,6 +76,7 @@ case "$method" in
     *) exit 2 ;;
 esac
 IFS=, read -ra routes <<< "$courses"
+if [[ ${SOLID_BOXES:-0} == 1 ]]; then opts+=(--solid_boxes); fi
 IFS=, read -ra references <<< "$up,$down"
 # Each task gets the same number of complete evaluation ladders.
 eval_worlds=$(( (${#references[@]} + ${#routes[@]}) * 8 ))

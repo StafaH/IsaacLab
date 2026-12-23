@@ -79,6 +79,7 @@ parser.add_argument(
 )
 parser.add_argument("--num_envs", type=int, default=4096, help="Training worlds")
 parser.add_argument("--triangle_pairs", type=int, default=None, help="Contact triangle pairs; raise for 64k worlds")
+parser.add_argument("--solid_boxes", action="store_true", help="Use solid obstacle and floor colliders in Newton")
 parser.add_argument("--eval_envs", type=int, default=320)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--iterations", type=int, default=4000)
@@ -399,6 +400,10 @@ cfg.sim.device, cfg.scene.num_envs, cfg.seed = DEVICE, N, args.seed
 if args.triangle_pairs:
     cfg.sim.physics.collision_cfg.max_triangle_pairs = args.triangle_pairs
 cfg.scene.terrain.terrain_generator = g1_terrain(clips, levels)
+if args.solid_boxes:
+    from course_boxes import SolidCourseTerrain
+
+    cfg.scene.terrain.class_type = SolidCourseTerrain
 cfg.task = g1_task(
     clips,
     levels,

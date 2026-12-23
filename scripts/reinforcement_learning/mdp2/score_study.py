@@ -176,6 +176,8 @@ def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bo
                 values, audit = read_family(
                     folder / f"{name}.{suffix}.json", f"{name}.pt", trained, range(first, first + count)
                 )
+                if settings.get("solid_boxes", False) != audit.get("solid_boxes", False):
+                    raise ValueError(f"Training and evaluation terrain colliders differ for {name}")
                 if conditions.setdefault(family, audit) != audit:
                     raise ValueError(f"Evaluation settings differ for {family} in {name}")
                 rates[family].append(values)

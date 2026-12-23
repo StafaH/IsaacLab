@@ -10,6 +10,7 @@ import json
 import runpy
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -23,6 +24,23 @@ from score_study import check_method, verify_matching
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_solid_boxes_use_each_origin_once_and_keep_the_recorded_layout(tmp_path):
+    from course_boxes import course_boxes
+
+    path = tmp_path / "clip.json"
+    obstacle = {"centre": [0.5, -0.5, 0.3], "size": [2.0, 1.0, 0.6], "yaw": 0.4}
+    path.write_text(json.dumps({"boxes": [obstacle]}))
+    clips = {key: SimpleNamespace(files=[path]) for key in ("up", "down", "other")}
+    terrain = SimpleNamespace(sub_terrains=clips, num_rows=1, size=(24.0, 24.0))
+    origins = np.array([[[24, 0, 0], [24, 0, 0], [0, -24, 0]]])
+    first, second, floor = course_boxes(terrain, origins)
+    np.testing.assert_allclose(first[0], [24.5, -0.5, 0.3])
+    np.testing.assert_allclose(second[0], [0.5, -24.5, 0.3])
+    assert first[1:] == second[1:] == (obstacle["size"], obstacle["yaw"])
+    assert floor[0][2] + 0.5 * floor[1][2] == 0
+    assert min(floor[1][:2]) / 2 >= 36
 
 
 def test_control_names_must_match_the_training_recipe():
