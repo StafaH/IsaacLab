@@ -237,11 +237,41 @@ def score_descent_study(paths: list[Path]):
     keys = [(clips, reset) for clips in ("0,5", "15,24") for reset in (False, True)]
     if set(cells) != set(keys):
         raise ValueError("Expected original and forward clips, each with adaptive and uniform resets")
+    report_drop_changes(descent_effects([cells[key] for key in keys]))
+
+
+def score_arrival_pair(paths: list[Path]):
+    """Compare action memory interventions for the same frozen policy and matched descent clock.
+
+    Only floor starters are exposed to the intervention. Standing starts and events before
+    reaching the box measure differences that can arise even without a change of command.
+    """
+    cells = {}
+    settings = None
+    for path in paths:
+        config, rates = score_drops(path)
+        probe = config.pop("drop_probe", None)
+        config.pop("out", None)
+        if probe not in ("matched", "clear") or probe in cells:
+            raise ValueError("Expected one matched and one clear probe")
+        if not config.get("load") or (settings is not None and settings != config):
+            raise ValueError(f"Unmatched policy or evaluation settings in {path}")
+        settings = config
+        cells[probe] = rates
+    if len(cells) != 2:
+        raise ValueError("Expected one matched and one clear probe")
+    change = cells["clear"] - cells["matched"]
+    report_drop_changes({"cleared minus retained action memory": change})
+    return change
+
+
+def report_drop_changes(effects: dict[str, np.ndarray]):
+    """Resample the same footprints for each height and report changes per attempted start."""
     indices = np.random.default_rng(7).integers(24, size=(10000, 24))
     print("Paired changes in percentage points. Intervals resample layouts for this seed only.")
     # Arrival itself depends on the policy. Compare floor starts unconditionally and isolate
     # descent with the separately randomized standing starts, keeping the two heights paired.
-    for effect, change in descent_effects([cells[key] for key in keys]).items():
+    for effect, change in effects.items():
         for label, rates in zip(("45 cm", "58 cm", "pooled"), (*change, change.mean(0))):
             lower, upper = np.quantile(100 * rates[indices].mean(1), [0.025, 0.975], axis=0)
             for i, name in enumerate(("reached top", "finished from floor", "finished from top")):
@@ -263,8 +293,14 @@ if __name__ == "__main__":
     split.add_argument("--mixed", action="store_true", help="Use continuous crossings followed by a tower")
     split.add_argument("--mixed_test", action="store_true", help="Reserved combined courses for confirmation")
     split.add_argument("--drops", action="store_true", help="Matched single-box heights and starts")
+    split.add_argument(
+        "--arrival_pair", action="store_true", help="Matched descent clock with and without action memory"
+    )
     split.add_argument("--descent_study", action="store_true", help="Four paired drop reports with training logs")
     options = parser.parse_args()
+    if options.arrival_pair:
+        score_arrival_pair(options.reports)
+        raise SystemExit(0)
     if options.descent_study:
         score_descent_study(options.reports)
         raise SystemExit(0)

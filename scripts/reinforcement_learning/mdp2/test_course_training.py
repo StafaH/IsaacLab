@@ -17,7 +17,7 @@ import torch
 from course_outcomes import DropHistory, FinishHistory, FinishMotion, completed_goal, stillness
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament, vary_walk_distance
 from hybrid_ppo import HybridPPO
-from score_courses import finish_speeds, mixed_losses, score_drops
+from score_courses import finish_speeds, mixed_losses, score_arrival_pair, score_drops
 from score_study import check_method
 from torch.nn import functional as F
 
@@ -149,8 +149,8 @@ def test_drop_arrival_marks_only_the_first_on_box_command_per_world():
     assert torch.equal(history.arrived, both)
 
 
-def test_drop_probe_requires_a_matched_deadline_and_every_arrival(tmp_path):
-    path = tmp_path / "probe.json"
+@pytest.fixture
+def drop_report():
     tasks = [f"climb_{i} z0.8 course" for first in (8500, 8600) for i in range(first, first + 24)]
     args = dict(
         frozen=True,
@@ -160,10 +160,17 @@ def test_drop_probe_requires_a_matched_deadline_and_every_arrival(tmp_path):
         segment=12,
         deadline="segment",
         drop_probe="matched",
+        load="policy.pt",
         eval_envs=96,
     )
     row = {"eval/episodes": [[1, 1, 0, 0, 0]] * 48, "eval/tasks": [[1, 0]] * 48, "eval/drop_arrivals": [1] * 48}
-    report = dict(args=args, tasks=tasks, history=[row], seen=[False] * 48, ends=[[[0, 0, 0], [1, 0, 1]]] * 48)
+    return dict(args=args, tasks=tasks, history=[row], seen=[False] * 48, ends=[[[0, 0, 0], [1, 0, 1]]] * 48)
+
+
+def test_drop_probe_requires_a_matched_deadline_and_every_arrival(tmp_path, drop_report):
+    path = tmp_path / "probe.json"
+    report = drop_report
+    args, row = report["args"], report["history"][0]
     path.write_text(json.dumps(report))
     _, rates = score_drops(path)
     np.testing.assert_array_equal(rates.mean((0, 1)), [1, 1, 0])
@@ -175,6 +182,23 @@ def test_drop_probe_requires_a_matched_deadline_and_every_arrival(tmp_path):
     path.write_text(json.dumps(report))
     with pytest.raises(ValueError, match="segment deadline"):
         score_drops(path)
+
+
+def test_arrival_pair_uses_unconditional_floor_outcomes_and_the_same_policy(tmp_path, drop_report):
+    matched, clear = tmp_path / "matched.json", tmp_path / "clear.json"
+    matched.write_text(json.dumps(drop_report))
+    drop_report["args"]["drop_probe"] = "clear"
+    # One robot reaches the platform and falls. Another never gets up. Both are floor losses.
+    drop_report["history"][0]["eval/tasks"][:2] = [[0, 0], [0, 0]]
+    drop_report["history"][0]["eval/drop_arrivals"][1] = 0
+    drop_report["ends"][:2] = [[[0, 0, 0], [0, 0, 2]], [[0, 0, 1], [0, 0, 1]]]
+    clear.write_text(json.dumps(drop_report))
+    change = score_arrival_pair([clear, matched])
+    np.testing.assert_array_equal(change.sum(1), [[-1, -2, 0], [0, 0, 0]])
+    drop_report["args"]["load"] = "other.pt"
+    clear.write_text(json.dumps(drop_report))
+    with pytest.raises(ValueError, match="Unmatched policy"):
+        score_arrival_pair([matched, clear])
 
 
 def test_reset_changes_only_future_discounts_and_advantage_groups():
