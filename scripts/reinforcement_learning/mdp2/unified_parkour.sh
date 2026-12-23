@@ -69,6 +69,7 @@ prefix=$out/${method}_s$seed
 share=0.25
 case "$method" in
     uniform|transfer|progress|deficit|height) opts=(--allocation "$method") ;;
+    height_static) opts=(--allocation height --fixed_walk) ;;
     uniform_stop|transfer_stop|progress_stop|deficit_stop)
         opts=(--allocation "${method%_stop}" --quiet_finish) ;;
     uniform_walk|transfer_walk|progress_walk|deficit_walk)

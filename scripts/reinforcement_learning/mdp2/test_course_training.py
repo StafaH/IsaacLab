@@ -93,6 +93,9 @@ def test_control_names_must_match_the_training_recipe():
     check_method("progress_stop", dict(config, quiet_finish=True))
     check_method("progress_walk", dict(config, vary_walk_distance=True))
     check_method("height_shuffled", dict(config, allocation="height", shuffle_allocation=True))
+    check_method("height_static", dict(config, allocation="height", fixed_walk=True))
+    with pytest.raises(ValueError, match="Incorrect fixed_walk"):
+        check_method("height_static", dict(config, allocation="height"))
     with pytest.raises(ValueError, match="Incorrect share"):
         check_method("progress_goal", config)
     with pytest.raises(ValueError, match="Incorrect allocation_role"):
@@ -381,6 +384,35 @@ def test_matching_prefers_walks_for_flat_legs_without_sampling_the_course_as_a_w
     config = dict(interval=100, log_interval=100, shuffle_allocation=False)
     run = dict(args=config, tasks=["a up", "b down", "c walk", "d course"], history=[first, second])
     verify_matching(run, np.zeros(4, dtype=bool))
+
+
+def test_fixed_walk_preference_survives_downhill_losses_and_empty_intervals():
+    tracking = torch.tensor([True, True, True, False])
+    clips = torch.tensor([0.4, -0.4, 0.0, 0.0])
+    steps = torch.tensor([[0.0], [0.0], [0.0], [-0.4]])
+    matcher = HeightMatching(steps, clips, tracking)
+    matcher.record(torch.tensor([3]), torch.tensor([0]), torch.tensor([True]))
+    weights = matcher.read(fixed_walk=True)
+    torch.testing.assert_close(weights, torch.tensor([2, 2, 5, 0]) / 9)
+    assert not matcher.failures.any()
+    torch.testing.assert_close(matcher.read(fixed_walk=True), weights)
+    first = {
+        "iteration": 100,
+        "full/step_heights": steps.tolist(),
+        "clip/step_heights": clips.tolist(),
+        "task_shares": [[0, 0, 0, 1], [1 / 3, 1 / 3, 1 / 3, 0]],
+        "full/episodes": [1, 0],
+        "full/completion": [0, 0],
+        "full/failed_legs": [[0], [0], [0], [1]],
+    }
+    second = dict(first, iteration=200, task_shares=[[0, 0, 0, 1], weights.tolist()])
+    config = dict(interval=100, log_interval=100, shuffle_allocation=False, fixed_walk=True)
+    run = dict(args=config, tasks=["a up", "b down", "c walk", "d course"], history=[first, second])
+    held = np.zeros(4, dtype=bool)
+    verify_matching(run, held)
+    config["fixed_walk"] = False
+    with pytest.raises(ValueError, match="prior failures at update 200"):
+        verify_matching(run, held)
 
 
 def test_matching_audit_uses_the_prior_interval_and_checks_shuffled_weights():

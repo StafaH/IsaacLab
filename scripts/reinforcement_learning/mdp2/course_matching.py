@@ -85,11 +85,19 @@ class HeightMatching:
         index = tasks * self.failures.shape[1] + reached.long()
         self.failures.view(-1).index_add_(0, index, lost.float())
 
-    def read(self):
-        """Return reset probabilities in task order and clear the interval, using uniform for no losses."""
-        votes = self.failures.flatten() @ self.votes
-        total = self.failures.sum()
+    def read(self, *, fixed_walk: bool = False):
+        """Clear this interval and return reset probabilities in task order.
+
+        The static control keeps the distribution for a failed flat step even after
+        the learner reaches obstacles. Only the adaptive rule needs observed losses.
+        """
         weights = torch.zeros_like(self.clips)
-        weights[self.ids] = torch.where(total > 0, votes / total.clamp_min(1), 1.0 / self.ids.numel())
+        if fixed_walk:
+            scores = (self.clips[self.ids] == 0).float()[None]
+            weights[self.ids] = tournament(scores, torch.ones_like(scores, dtype=torch.bool))[0]
+        else:
+            votes = self.failures.flatten() @ self.votes
+            total = self.failures.sum()
+            weights[self.ids] = torch.where(total > 0, votes / total.clamp_min(1), 1.0 / self.ids.numel())
         self.failures.zero_()
         return weights

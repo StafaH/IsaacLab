@@ -34,23 +34,27 @@ def check_method(method: str, config: dict):
         "clips",
         "practice",
         "shuffled",
+        "static",
         "goal",
         "stop",
         "walk",
     ):
         raise ValueError(f"Unknown condition {method}")
-    if rule == "height" and variant not in ("", "shuffled"):
+    if variant == "static" and rule != "height":
+        raise ValueError(f"Unknown static condition {method}")
+    if rule == "height" and variant not in ("", "shuffled", "static"):
         raise ValueError(f"Unknown height matching condition {method}")
     expected = {
         "allocation": rule,
         "allocation_role": variant if variant in ("clips", "practice") else "both",
         "shuffle_allocation": variant == "shuffled",
+        "fixed_walk": variant == "static",
         "share": 0.0 if variant == "goal" else 0.25,
         "quiet_finish": variant == "stop",
         "vary_walk_distance": variant == "walk",
     }
     for key, value in expected.items():
-        if config.get(key, False if key in ("quiet_finish", "vary_walk_distance") else None) != value:
+        if config.get(key, False if key in ("quiet_finish", "vary_walk_distance", "fixed_walk") else None) != value:
             raise ValueError(f"Incorrect {key} for {method}")
     return set(expected)
 
@@ -104,6 +108,9 @@ def verify_matching(run: dict, held: np.ndarray):
     # Count ordered pairs won by each clip. Use the same precision as the training geometry.
     target = legs.reshape(-1, 1)
     candidates = clips[eligible]
+    fixed_walk = config.get("fixed_walk", False)
+    if fixed_walk and (config["shuffle_allocation"] or not walking[eligible].any()):
+        raise ValueError("Expected unshuffled walking references for the static control")
     magnitude = np.abs(target) + np.abs(candidates)
     distance = np.abs(target - candidates) / np.where(magnitude == 0, np.float32(1), magnitude)
     score = 1 - distance
@@ -124,6 +131,11 @@ def verify_matching(run: dict, held: np.ndarray):
         if failed[held | ~courses].any() or (failed < 0).any() or failed.sum() != round(losses):
             raise ValueError(f"Invalid failed leg counts at update {row['iteration']}")
         expected = failed.ravel() @ votes / failed.sum() if failed.any() else uniform
+        if fixed_walk:
+            # A non-walk wins only if both draws are non-walks. Split each group's
+            # probability equally among its members, even in a block with no losses.
+            fraction = walking[eligible].mean()
+            expected = (1 - fraction + walking[eligible]) / len(candidates)
 
 
 def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range):
@@ -154,7 +166,7 @@ def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range):
         raise ValueError(f"Unexpected drop probe during evaluation in {path}")
     if config.pop("contact_regions", False):
         raise ValueError(f"Use standard evaluations for the main comparison in {path}")
-    if config.pop("quiet_finish", False) or config.pop("vary_walk_distance", False):
+    if any(config.pop(key, False) for key in ("quiet_finish", "vary_walk_distance", "fixed_walk")):
         raise ValueError(f"Unexpected training condition during evaluation in {path}")
     return np.asarray(rows), {k: v for k, v in config.items() if k not in ("load", "out", "course_trace")}
 

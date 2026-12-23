@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-# Compare all four samplers on separate devices. Usage: compare_parkour.sh RUN_ROOT [SEED...]
+# Compare samplers on separate devices. Usage: compare_parkour.sh RUN_ROOT [SEED...]
 # Use identical budgets, raw motions, and random initialization. MIXED=1 also scores continuous
 # courses after training. Prepare their geometry once with REPLICATION=mixed audit_courses.sh RUN_ROOT prepare.
 set -euo pipefail
@@ -17,11 +17,19 @@ if [[ ${HEIGHT_STUDY:-0} == 1 && ( -n ${CONTROL_SAMPLER:-} || ${WALK_STUDY:-0} =
     echo "Use HEIGHT_STUDY separately from other comparisons" >&2
     exit 2
 fi
-if [[ ! -d $out/motions ]]; then bash "$scripts/unified_parkour.sh" "$root" prepare; fi
 methods=(uniform deficit progress transfer)
 # Same practice rule in all cells. Only the tracking sampler differs.
 if [[ ${HEIGHT_STUDY:-0} == 1 ]]; then
     methods=(deficit_practice deficit height height_shuffled)
+fi
+# Follow the walking study with a fixed flat-step preference, goal rewards alone
+# and uniform selection for both roles. Reuse the same geometry and training seeds.
+if [[ ${HEIGHT_CONTROLS:-0} == 1 ]]; then
+    if [[ ${HEIGHT_STUDY:-0} != 1 || ${WALK_REFERENCES:-0} != 1 ]]; then
+        echo "HEIGHT_CONTROLS requires HEIGHT_STUDY=1 and WALK_REFERENCES=1" >&2
+        exit 2
+    fi
+    methods=(height_static deficit_goal uniform)
 fi
 if [[ ${WALK_STUDY:-0} == 1 ]]; then
     if [[ -n ${CONTROL_SAMPLER:-} || ${DESCENT_STUDY:-0} == 1 ]]; then
@@ -39,6 +47,7 @@ if [[ -n ${CONTROL_SAMPLER:-} ]]; then
     fi
     methods=("${CONTROL_SAMPLER}_clips" "${CONTROL_SAMPLER}_practice" "${CONTROL_SAMPLER}_shuffled" "${CONTROL_SAMPLER}_goal")
 fi
+if [[ ! -d $out/motions ]]; then bash "$scripts/unified_parkour.sh" "$root" prepare; fi
 # DESCENT_STUDY=1 crosses the choice of downward references with the sampling of tracking starts.
 if [[ ${DESCENT_STUDY:-0} == 1 ]]; then
     methods=(transfer_original transfer_even transfer_forward transfer_forward_even)

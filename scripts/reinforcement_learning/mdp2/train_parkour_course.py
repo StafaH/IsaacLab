@@ -99,6 +99,11 @@ parser.add_argument(
     help="Sampling rule for practice tasks. Height uses deficit for goal practice and matches clips to failed steps",
 )
 parser.add_argument(
+    "--fixed_walk",
+    action="store_true",
+    help="After the common first interval keep height matching at its flat-step tracking probabilities",
+)
+parser.add_argument(
     "--allocation_role",
     choices=["both", "clips", "practice"],
     default="both",
@@ -351,6 +356,8 @@ if args.allocation == "transfer" and not args.full_courses:
     parser.error("Transfer allocation requires --full_courses")
 if args.allocation == "height" and (not args.course_offsets or args.allocation_role != "both" or not args.share):
     parser.error("Height matching requires a course ladder, both allocation roles and tracking worlds")
+if args.fixed_walk and (args.allocation != "height" or args.shuffle_allocation):
+    parser.error("Fixed walking probabilities require height matching without shuffling")
 if args.vary_walk_distance and not (args.full_courses and args.course_offsets):
     parser.error("Varying walking distances requires a course ladder starting on flat terrain")
 if (args.allocation_role != "both" or args.shuffle_allocation) and (
@@ -766,6 +773,8 @@ if args.full_courses:
             parser.error("The terrain curriculum needs disjoint training courses at every level")
         terrain_ladder = CourseLadder(stages.repeat(1, full_count // len(ids)), is_tower, kind_seen)
         if args.allocation == "height":
+            if args.fixed_walk and not (walking & kind_seen[1]).any():
+                parser.error("The static control requires walking references")
             matching = HeightMatching.from_layouts(MOTIONS_DIR, names, stages, kind_seen[1], WMAX)
         if args.vary_walk_distance:
             flat_tasks = torch.zeros_like(seen)
@@ -1810,7 +1819,7 @@ def schedule(k):
             }
         )
     if matching is not None:
-        task_shares[1].copy_(matching.read())
+        task_shares[1].copy_(matching.read(fixed_walk=args.fixed_walk))
         if args.shuffle_allocation:
             task_shares[1:].copy_(shuffle_allocation(task_shares[1:], kind_seen[1:], shuffle_rng))
     elif args.shuffle_allocation:
