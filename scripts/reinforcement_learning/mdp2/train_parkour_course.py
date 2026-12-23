@@ -28,6 +28,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 import warp as wp
+from course_outcomes import FinishHistory, completed_goal
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
 from isaaclab_experimental import mdp2
@@ -1160,6 +1161,8 @@ wild = zeros(2)
 evaluation = {name: zeros(A, TASKS, RUNGS) for name in ("episodes", "success", "waypoints")}
 stage = arrays[mdp2.term_state("quantities.course", "stage")].torch
 waypoint_index = rewards.index("waypoint_reached")
+goal_index = rewards.index("goal_reached")
+deadline_index = terminations.index("episode_ended")
 reached = zeros(N)
 trial = {name: zeros(A, TASKS, RUNGS) for name in ("episodes", "success", "waypoints")}
 success_rate = zeros(TASKS, RUNGS)
@@ -1167,13 +1170,14 @@ length = zeros(N)
 actions = zeros(N, ACTIONS)
 smooth = zeros(N, ACTIONS)
 fresh = torch.ones(N, 1, dtype=torch.bool, device=DEVICE)
-# Of a frozen evaluation: the deadline of every world's episode, and the ends of the evaluation episodes on courses,
-# per task, segment and cause (at the goal, out of time, early).
-deadline = zeros(N)
+# Ends of the frozen evaluation episodes on courses, per task, segment and cause (at the goal, out of time, early).
 opening = torch.ones(N, dtype=torch.bool, device=DEVICE)
 ends = zeros(TASKS, WMAX + 1, 3)
 if args.frozen:
     failure_terms = zeros(TASKS, RUNGS, WMAX + 1, len(terminations))
+    evaluation["stable"] = zeros(A, TASKS, RUNGS)
+    final_target = root_pose[tasks[eval_task, 2], :3] + tile_origin[tasks[eval_task, 0]]
+    finish_history = FinishHistory(final_target, steps(1.0), **cfg.task.quantities["at_goal"].params)
 
 
 def command(done=None):
@@ -1290,15 +1294,19 @@ def rollout(obs):
                     obs["policy"][train[a]], obs["critic"][train[a]], *imitation, update_stats=not args.frozen
                 )
                 actions[evals[a]] = evaluation_actions(ppo, eval_input, evals[a])
-        deadline.copy_(episode[:, 7])
+        if args.frozen:
+            last_leg = episode[T:, 0] + episode[T:, 11] * (stage[T:] + 1) >= episode[T:, 2]
+            finish_history.observe(robot.data.root_link_pose_w.torch[T:], last_leg, episode[T:, 5])
         obs, reward, terminated, truncated, _ = env.step(command())
         # Observation refresh can recompute the course and clear its one-step "advanced" state.
         # The transition retains the exact waypoint bonus that the environment paid for this action.
         waypoint = env.transition.reward_terms.torch[:T, waypoint_index]
+        goal_reward = env.transition.reward_terms.torch[:, goal_index]
+        end_flags = env.transition.termination_terms.torch
+        completed = completed_goal(goal_reward, end_flags, deadline_index, truncated)
         # A world whose simulation diverged ends: keep what it held out of the learners.
         obs = {name: torch.nan_to_num(value, posinf=0.0, neginf=0.0) for name, value in obs.items()}
-        reward = torch.nan_to_num(reward, posinf=0.0, neginf=0.0)
-        learned = reward
+        learned = torch.nan_to_num(reward, posinf=0.0, neginf=0.0)
         if style is not None:
             # A goal world's transition since its last step, unless it reset in between, is rewarded by its style.
             with torch.no_grad():
@@ -1307,7 +1315,6 @@ def rollout(obs):
                 pose = world_poses(torch.where(reset, meta["next_tile"][:T], meta["tile"][:T]))
                 transition = torch.cat([style_pose, pose], dim=-1)
                 valid = (meta["kind"][:T] == 0) & ~reset
-                learned = reward.clone()
                 styled = style.reward(transition) * valid
                 learned[:T] += args.style * env.step_dt * styled
                 style_seen.add_(torch.stack([styled.sum(), valid.sum()]))
@@ -1329,7 +1336,6 @@ def rollout(obs):
             gain = torch.nan_to_num(goal_distance - distance, nan=0.0)
             gain = torch.where((gain.abs() > 0.15) | (stage[:T] != goal_stage), torch.zeros_like(gain), gain)
             goal_stage.copy_(stage[:T])
-            learned = learned.clone()
             shaping = args.progress * gain * (meta["kind"][:T] == 0).float()
             if args.foot_clearance or args.landing:
                 # Long courses place a standing target 45-50 cm inside each leading edge. Reward the swing
@@ -1422,9 +1428,10 @@ def rollout(obs):
                 bank_vel[slots] = data.root_com_vel_w.torch[worlds, :6]
                 bank_count[0] += len(worlds)
         # A world out of time on its goal or waypoint; with --deadline_cost, a goal world's costs as an early end would.
-        expired = (terminated[:T] & (reward[:T] <= 10.0) & (length[:T] + 1.0 >= deadline[:T] - 1.0)).float()
+        expired = (end_flags[:T, deadline_index] & ~completed[:T]).float()
+        # A terminal safety failure must not earn the goal bonus on the same transition.
+        learned[:T] -= torch.where(completed[:T], 0.0, goal_reward[:T])
         if args.deadline_cost:
-            learned = learned.clone()
             learned[:T] -= args.deadline_cost * expired * (meta["kind"][:T] == 0).float()
         size = learned[:T].abs()
         wild[0].add_((size > args.reward_clip).sum())
@@ -1433,10 +1440,9 @@ def rollout(obs):
         for a, ppo in enumerate(learners):
             ppo.record(learned[train[a]], terminated[train[a]], truncated[train[a]])
 
-        # An episode that reached its goal ends with the reward of the goal, which is 20.
         done = terminated | truncated
         length.add_(1.0)
-        success = (terminated & (reward > 10.0)).float()
+        success = completed.float()
         task_index = meta["kind"][:T] * TASKS + meta["task"][:T]
         if transfer is not None:
             transfer.sources[learners[0].t - 1].copy_(task_index[full_count:])
@@ -1454,7 +1460,7 @@ def rollout(obs):
         stats["steps"].view(-1).index_add_(0, index, done[:T] * length[:T])
         stats["lost"].view(-1).index_add_(0, index, terminated[:T].float())
         kind = meta["kind"][:T]
-        flags = env.transition.termination_terms.torch[:T].float() * done[:T, None].float()
+        flags = end_flags[:T].float() * done[:T, None].float()
         causes["terms"].index_add_(0, kind, flags)
         within = torch.stack([length[:T] + 1.0 <= steps_ for steps_ in EARLY], dim=-1)
         causes["early"].index_add_(0, kind, (terminated[:T, None] & within).float())
@@ -1469,11 +1475,13 @@ def rollout(obs):
         trial["success"].view(-1).index_add_(0, index, success[T:])
         trial["waypoints"].view(-1).index_add_(0, index, done[T:] * (reached[T:] + success[T:]))
         if args.frozen:
+            stable = finish_history.finish(completed[T:], done[T:])
+            evaluation["stable"].view(-1).index_add_(0, index, (counted & stable).float())
             # Where and how the evaluation episodes on courses end: on the segment after the waypoint they last
             # reached, and at the goal, out of time, or early (a fall, or off the tile).
             ended = counted & (stride[eval_task] > 0)
             segment = (rung % (RUNGS - 1) + reached[T:].long()).clamp(max=WMAX)
-            timeout = truncated[T:] | (length[T:] >= deadline[T:] - 1.0)
+            timeout = truncated[T:] | end_flags[T:, deadline_index]
             cause = torch.where(success[T:] > 0, 0, torch.where(timeout, 1, 2))
             index = ((eval_task * (WMAX + 1) + segment) * 3 + cause)[ended]
             ends.view(-1).index_add_(0, index, torch.ones_like(index, dtype=ends.dtype))
@@ -1481,7 +1489,7 @@ def rollout(obs):
             # Multiple limits can fire on one step. These flags are not mutually exclusive causes.
             failure = ended & (success[T:] == 0)
             slot = (eval_task * RUNGS + rung) * (WMAX + 1) + segment
-            flags = env.transition.termination_terms.torch[T:].float() * failure[:, None]
+            flags = end_flags[T:].float() * failure[:, None]
             failure_terms.view(-1, len(terminations)).index_add_(0, slot, flags)
         if args.starts == "frontier":
             passed = (reached[:T] + success[:T]) > 0
@@ -1712,6 +1720,8 @@ for k in range(1, args.iterations + 1):
             row["full/progress"] = (full_stats[2] / full_stats[0].clamp_min(1)).tolist()
             row["tracking_fraction"] = (transition_counts[1].sum() / transition_counts.sum()).item()
             full_stats.zero_()
+        if args.frozen:
+            row["eval/stable_finishes"] = evaluation["stable"][leader].tolist()
         if down_windows:
             row["down_tracking_starts"] = {name: tracking_starts[i:j].tolist() for name, (i, j) in down_windows.items()}
             tracking_starts.zero_()

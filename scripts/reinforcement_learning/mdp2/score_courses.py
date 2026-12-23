@@ -42,11 +42,17 @@ def score(path: Path, first: int, size: int):
         rates.append([row["eval/tasks"][i][rung] for rung in (0, 4)])
     rates = np.array(rates)
     hits = np.rint(rates * expected).astype(int)
+    stable = ""
+    if "eval/stable_finishes" in row:
+        counts = np.asarray(row["eval/stable_finishes"])[[data["tasks"].index(task) for task in tasks]][:, [0, 4]]
+        if (counts < 0).any() or (counts > hits).any():
+            raise ValueError(f"Inconsistent one-second finishes in {path}")
+        stable = f", held for the final second {int(counts.sum())}/{2 * expected * size}"
     print(
         f"{path.stem} {hits.sum()}/{2 * expected * size} ({rates.mean():.1%}),"
         f" nominal {rates[:, 0].mean():.1%}, perturbed {rates[:, 1].mean():.1%},"
         f" layouts with a finish {(hits.sum(axis=1) > 0).sum()}/{size},"
-        f" counts by layout {hits.sum(axis=1).tolist()}"
+        f" counts by layout {hits.sum(axis=1).tolist()}{stable}"
     )
     return data["tasks"], data["seen"], args, rates
 
@@ -66,6 +72,7 @@ def score_drops(path: Path):
     for first, height in ((8500, 45), (8600, 58)):
         results = []
         failures = []
+        stable = []
         for number in range(first, first + 24):
             i = data["tasks"].index(f"climb_{number} z0.8 course")
             if data["seen"][i] or row["eval/episodes"][i] != [expected, expected, 0, 0, 0]:
@@ -76,6 +83,11 @@ def score_drops(path: Path):
             ascended = expected - ends[0, 1:].sum()
             if ends.sum() != 2 * expected or ends[:, 0].sum() != floor + top or not 0 <= floor <= ascended:
                 raise ValueError(f"Inconsistent leg totals on layout {number} in {path}")
+            if "eval/stable_finishes" in row:
+                counts = np.asarray(row["eval/stable_finishes"][i][:2])
+                if (counts < 0).any() or (counts > [floor, top]).any():
+                    raise ValueError(f"Inconsistent one-second finishes on layout {number} in {path}")
+                stable.append(counts)
             if "failure_terms" in data:
                 # Rung zero climbed here, rung one started here. Segment one is the descent in both cases.
                 flags = np.asarray(data["failure_terms"][i], dtype=int)[:2, 1]
@@ -89,6 +101,11 @@ def score_drops(path: Path):
             f"{path.stem} {height} cm: reached top {ascended}/{total}, finished from floor {floor}/{total},"
             f" finished after arrival {floor}/{ascended}, finished from standing on top {top}/{total}"
         )
+        if stable:
+            held_floor, held_top = np.sum(stable, axis=0).astype(int)
+            print(
+                f"  held for the final second after arrival {held_floor}/{ascended}, from standing {held_top}/{total}"
+            )
         if failures:
             for name, counts, starts in zip(("after climb", "standing"), np.sum(failures, axis=0), (ascended, total)):
                 flags = " ".join(f"{key}={n}" for key, n in zip(data["terms"], counts) if n)

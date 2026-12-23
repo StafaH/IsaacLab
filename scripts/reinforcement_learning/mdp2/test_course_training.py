@@ -14,11 +14,33 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from course_outcomes import FinishHistory, completed_goal
 from course_transfer import CourseLadder, CourseTransfer, shuffle_allocation, tournament
 from hybrid_ppo import HybridPPO
 from torch.nn import functional as F
 
 pytestmark = pytest.mark.unit
+
+
+def test_completion_requires_the_goal_and_an_uncontested_deadline():
+    # The goal term can fire together with a foot impact on the final transition.
+    goal = torch.tensor([20, 20, 20, 0, 20])
+    flags = torch.tensor([[0, 1], [1, 1], [1, 0], [0, 1], [0, 1]], dtype=torch.bool)
+    truncated = torch.tensor([False, False, False, False, True])
+    assert completed_goal(goal, flags, 1, truncated).tolist() == [True, False, False, False, False]
+
+
+def test_continuous_finish_cannot_span_an_excursion_or_a_reset():
+    history = FinishHistory(torch.zeros(4, 3), steps=2, height_tolerance=0.15, min_upright=0.9)
+    pose = torch.zeros(4, 7)
+    pose[:, 6] = 1
+    radius = torch.full((4,), 0.3)
+    all_worlds = torch.ones(4, dtype=torch.bool)
+    history.observe(pose, all_worlds, radius)
+    history.finish(~all_worlds, torch.tensor([False, True, False, False]))
+    pose[2, 2] = 0.2
+    history.observe(pose, torch.tensor([True, True, True, False]), radius)
+    assert history.finish(all_worlds, all_worlds).tolist() == [True, False, False, False]
 
 
 def test_reset_changes_only_future_discounts_and_advantage_groups():
