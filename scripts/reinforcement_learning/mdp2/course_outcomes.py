@@ -27,44 +27,79 @@ def completed_goal(goal_reward: torch.Tensor, flags: torch.Tensor, deadline_inde
     return (goal_reward > 0) & flags[:, deadline_index] & (flags.count_nonzero(dim=1) == 1) & ~truncated
 
 
-class FinishClock:
-    """Spend the unused course budget on the final leg of full-height training runs.
+def course_with_finish_clock(course):
+    """Apply the remaining budget on the actual advance into the final leg.
 
-    Only the designated full-start worlds use this clock. A zero leg count marks a
-    task on an easier rung. The MDP still advances each waypoint and sets its own
-    deadline, so the critic sees the new budget on the transition into the last leg.
+    A negative renewal marks selected full starts. The regular course term leaves
+    these clocks alone. Renew them here on every advance, including when MDP2
+    refreshes the quantity for observations in the same control step.
     """
 
-    def __init__(self, legs: torch.Tensor, segment: int):
+    def compute(
+        episode,
+        clip_root_pose,
+        env_origins,
+        root_link_pose_w,
+        stage,
+        advanced,
+        episode_length,
+        *,
+        radius,
+        height_tolerance,
+    ):
+        result = course(
+            episode,
+            clip_root_pose,
+            env_origins,
+            root_link_pose_w,
+            stage,
+            advanced,
+            episode_length,
+            radius=radius,
+            height_tolerance=height_tolerance,
+        )
+        segment = -episode[:, 12]
+        legs = (episode[:, 2] - episode[:, 0]) / episode[:, 11].clamp_min(1)
+        deadline = torch.where(stage + 1 == legs, legs * segment, episode_length + segment)
+        episode[:, 7] = torch.where((advanced > 0) & (segment > 0), deadline, episode[:, 7])
+        return result
+
+    return compute
+
+
+class FinishClock:
+    """Validate the final deadline and count extra exposure in whole-start worlds."""
+
+    def __init__(self, legs: torch.Tensor, segment: int, worlds: int):
         self.legs = legs
         self.segment = segment
-        self.counts = torch.zeros(4, device=legs.device, dtype=torch.long)
+        self.counts = torch.zeros(5, device=legs.device, dtype=torch.long)
+        self.duration = torch.zeros(worlds, device=legs.device, dtype=torch.long)
+        self.previous = torch.zeros(worlds, device=legs.device)
 
-    def renew(self, episode, task, stage, length):
-        """Set the renewal amount before MDP2 increments the episode length and checks proximity."""
+    def check(self, episode, task, stage):
+        """Inspect the active leg before the next action, including consecutive advances."""
         legs = self.legs[task]
-        total = legs * self.segment
-        renewal = episode[:, 12]
-        renewal.copy_(torch.where(stage + 2 == legs, total - length - 1, renewal))
-        # On the final leg the last renewal is retained. Its difference from the
-        # absolute deadline gives the negative of the clock at waypoint entry.
         final = stage + 1 == legs
-        deadline = episode[:, 7]
-        self.late = final & (length + renewal - deadline >= self.segment)
+        self.duration.masked_fill_(~final, 0)
+        self.late = final & (self.duration >= self.segment)
+        self.duration.add_(final)
         self.counts[0] += final.sum()
-        self.counts[1] += (final & (deadline != total)).sum()
+        self.counts[1] += (final & (episode[:, 7] != legs * self.segment)).sum()
         self.counts[2] += self.late.sum()
+        self.counts[4] += (final & (stage > self.previous + 1)).sum()
+        self.previous.copy_(stage)
 
     def observe(self, holding):
         """Count extra transitions that actually earned the existing balance reward."""
         self.counts[3] += (self.late & holding).sum()
 
     def read(self):
-        final, errors, extra, held = self.counts.tolist()
+        final, errors, extra, held, double = self.counts.tolist()
         if errors:
             raise RuntimeError(f"Incorrect course deadline on {errors} of {final} final-leg steps")
         self.counts.zero_()
-        return {"final_steps": final, "extra_steps": extra, "extra_held": held}
+        return {"final_steps": final, "extra_steps": extra, "extra_held": held, "multiple_advances": double}
 
 
 def stillness(velocity: torch.Tensor, radius: float) -> torch.Tensor:

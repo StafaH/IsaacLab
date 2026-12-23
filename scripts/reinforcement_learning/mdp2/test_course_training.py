@@ -22,6 +22,7 @@ from course_outcomes import (
     FinishHistory,
     FinishMotion,
     completed_goal,
+    course_with_finish_clock,
     link_linear_velocity,
     set_drop_targets,
     stillness,
@@ -62,24 +63,35 @@ def test_lost_holds_include_all_starts_in_the_denominator_and_respect_paired_out
         hold_rates(row, 0, hits, stable)
 
 
-def test_finish_clock_uses_saved_time_only_on_the_final_renewal_of_full_courses():
-    clock = FinishClock(torch.tensor([0, 4, 10]), segment=12)
-    episode = torch.zeros(4, 16)
-    episode[:, 12] = 12
-    task = torch.tensor([0, 1, 1, 2])
-    stage = torch.tensor([2, 1, 2, 8])
-    length = torch.tensor([15, 16, 17, 86])
-    clock.renew(episode, task, stage, length)
-    assert episode[:, 12].tolist() == [12, 12, 30, 33]
-    # MDP2 increments the step counter before reaching the next waypoint.
-    episode[:, 7] = length + 1 + episode[:, 12]
-    stage += 1
-    for elapsed in [0, 11, 12]:
-        clock.renew(episode, task, stage, length + 1 + elapsed)
-        clock.observe(torch.tensor([True, True, False, True]))
-    assert clock.read() == {"final_steps": 6, "extra_steps": 2, "extra_held": 1}
-    episode[2, 7] += 1
-    clock.renew(episode, task, stage, length + 14)
+def test_finish_clock_handles_two_overlapping_waypoints_in_one_step():
+    from isaaclab_tasks.mdp2.parkour.mdp.quantities import course
+
+    compute = course_with_finish_clock(course.torch.compute)
+    clock = FinishClock(torch.tensor([4, 0]), segment=12, worlds=2)
+    # Consecutive tower targets are 50 cm apart, each with radius 30 cm.
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.5, 0.0, 0.0], [4.0, 0.0, 0.0]])
+    episode = torch.zeros(2, 16)
+    episode[:, 2] = 4
+    episode[:, 7] = 23
+    episode[:, 11] = 1
+    episode[:, 12] = torch.tensor([-12, 12])
+    task = torch.arange(2)
+    stage = torch.ones(2)
+    advanced = torch.zeros(2)
+    origin = torch.zeros(2, 3)
+    position = torch.tensor([[2.25, 0.0, 0.0]]).repeat(2, 1)
+    elapsed = torch.full((2,), 18, dtype=torch.int32)
+    clock.check(episode, task, stage)
+    for expected in ([30, 30], [48, 30], [48, 30]):
+        compute(episode, positions, origin, position, stage, advanced, elapsed, radius=0.3, height_tolerance=0.15)
+        assert episode[:, 7].tolist() == expected
+    assert stage.tolist() == [3, 3]
+    for _ in range(13):
+        clock.check(episode, task, stage)
+        clock.observe(torch.tensor([True, True]))
+    assert clock.read() == {"final_steps": 13, "extra_steps": 1, "extra_held": 1, "multiple_advances": 1}
+    episode[0, 7] += 1
+    clock.check(episode, task, stage)
     with pytest.raises(RuntimeError, match="Incorrect course deadline"):
         clock.read()
 

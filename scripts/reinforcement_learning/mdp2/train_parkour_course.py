@@ -36,6 +36,7 @@ from course_outcomes import (
     FinishHistory,
     FinishMotion,
     completed_goal,
+    course_with_finish_clock,
     link_linear_velocity,
     set_drop_targets,
     stillness,
@@ -442,6 +443,9 @@ cfg.task = g1_task(
     actor=args.actor,
     randomize=tuple(filter(None, args.randomize.split(","))),
 )
+if args.finish_clock:
+    quantity = cfg.task.quantities["course"]
+    quantity.term = replace(quantity.term, torch=course_with_finish_clock(quantity.term.torch.compute))
 cfg.task.rewards["body_pos"].params["scale"] = args.body_scale
 cfg.task.terminations["foot_impact"].params["threshold"] = args.impact_limit
 for name in ("unsafe_contact", "foot_impact"):
@@ -799,7 +803,7 @@ if args.full_courses:
     if args.finish_clock:
         legs = torch.zeros_like(WAYPOINTS)
         legs[targets] = WAYPOINTS[targets]
-        finish_clock = FinishClock(legs, steps(args.segment))
+        finish_clock = FinishClock(legs, steps(args.segment), full_count)
     is_tower = root_pose[tasks[:, 2], 2] > root_pose[tasks[:, 1], 2] + 0.2
     if is_tower[full_tasks].sum() * 2 != full_count:
         parser.error("Provide equal numbers of lines and towers for full runs")
@@ -905,6 +909,10 @@ def write_episodes(task, frame, tracks, offset, index):
         # A world on a course has the time of a waypoint for each: reaching one gives it the time of the next.
         values[:, 7] = torch.where(on_course, float(steps(args.segment)), values[:, 7])
         values[:, 12] = on_course * float(steps(args.segment))
+        if finish_clock is not None and index is not eval_task:
+            # Only full starts at the top of the ladder use the extended last leg.
+            renewal = values[:full_count, 12]
+            renewal.masked_fill_(finish_clock.legs[index[:full_count]] > 0, -float(steps(args.segment)))
     # A course spans its tile: a world leaves it near the edge, and other tasks 3.5 m from the middle.
     values[:, 13] = torch.where(on_course, 0.5 * TILE_SIZE - 0.3, 3.5)
     # Links that must not carry the robot end a goal world's episode past the unsafe limit once the schedule allows
@@ -1452,7 +1460,7 @@ def prepare_finish():
     """Renew training clocks or record evaluation poses before a step can reset a world."""
     if finish_clock is not None:
         full = slice(full_count)
-        finish_clock.renew(episode[full], meta["task"][full], stage[full], length[full])
+        finish_clock.check(episode[full], meta["task"][full], stage[full])
     if not args.frozen:
         return
     last_leg = episode[T:, 0] + episode[T:, 11] * (stage[T:] + 1) >= episode[T:, 2]
