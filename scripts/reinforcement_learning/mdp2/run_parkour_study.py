@@ -103,6 +103,7 @@ def run(script: str, *args, log: Path | None = None, **settings):
         "EXIT_ACTOR",
         "EXIT_DISTANCE",
         "EXIT_MATCH",
+        "ROUTE_PREVIEW",
         "WALK_REFERENCES",
         "FINE_PHYSICS",
         "CONTACT_REGIONS",

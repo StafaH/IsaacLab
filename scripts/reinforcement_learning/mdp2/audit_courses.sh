@@ -117,6 +117,7 @@ fi
 if [[ -n ${COURSE_TRACE:-} ]]; then audit+=(--course_trace "$COURSE_TRACE"); fi
 if [[ ${CONTACT_REGIONS:-0} == 1 ]]; then audit+=(--contact_regions); fi
 if [[ ${SOLID_BOXES:-0} == 1 ]]; then audit+=(--solid_boxes); fi
+if [[ ${ROUTE_PREVIEW:-0} == 1 ]]; then audit+=(--route_preview); fi
 uv run --no-sync python "$scripts/train_parkour_course.py" \
     --gains stiff --residual_rad 0.5 --ema 0.5 --damping 0.1 --hidden 512 256 128 --actor full --root_height world \
     --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --hard 1 --impact_limit 1500 --contact_grace 10 \

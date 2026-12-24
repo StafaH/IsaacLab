@@ -69,6 +69,9 @@ prefix=$out/${method}_s$seed
 share=0.25
 case "$method" in
     uniform|transfer|progress|deficit|height) opts=(--allocation "$method") ;;
+    paired_verified|paired_shuffled|paired_uniform|paired_deficit)
+        opts=(--allocation deficit --ladder 0,1,2,3,4 --practice_rule "${method#paired_}" --stop_practice --route_preview)
+        ;;
     height_static) opts=(--allocation height --fixed_walk) ;;
     uniform_stop|transfer_stop|progress_stop|deficit_stop)
         opts=(--allocation "${method%_stop}" --quiet_finish) ;;
@@ -94,6 +97,7 @@ case "$method" in
     *) exit 2 ;;
 esac
 if [[ ${SOLID_BOXES:-0} == 1 ]]; then opts+=(--solid_boxes); fi
+if [[ ${ROUTE_PREVIEW:-0} == 1 && $method != paired_* ]]; then opts+=(--route_preview); fi
 if [[ ${FINISH_CLOCK:-0} == 1 ]]; then opts+=(--finish_clock); fi
 if [[ ${VARY_LANDINGS:-0} == 1 ]]; then opts+=(--vary_landings); fi
 if [[ -n ${MOTION_COST:-} ]]; then opts+=(--motion_cost "$MOTION_COST"); fi

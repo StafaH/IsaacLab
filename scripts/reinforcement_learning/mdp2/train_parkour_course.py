@@ -15,6 +15,9 @@ of the task, and frames a quarter, a half, and three quarters of the way to the 
 ``--share`` is the probability of tracking at a reset. With ``--full_courses`` it instead reserves a fixed
 fraction of training worlds for tracking. A quarter of all worlds run the specified training courses
 from the beginning. The rest practice from intermediate states.
+
+With paired practice, the eval budget beyond one complete ladder instead runs
+training-only experiments. Their outcomes never enter evaluation or PPO.
 """
 
 import argparse
@@ -25,6 +28,7 @@ import re
 import time
 from dataclasses import replace
 
+import course_practice as practice
 import gymnasium as gym
 import numpy as np
 import torch
@@ -330,6 +334,13 @@ parser.add_argument(
     help="Cost per second per rad² from the closest training motion in goal worlds",
 )
 parser.add_argument("--motion_root", action="store_true", help="Match pelvis tilt and velocity with the joint motion")
+parser.add_argument("--route_preview", action="store_true", help="Show the actor the leg after its current target")
+parser.add_argument("--stop_practice", action="store_true", help="End half of short course practice at the next goal")
+parser.add_argument(
+    "--practice_rule",
+    choices=["verified", "shuffled", "uniform", "deficit"],
+    help="Test motion updates in training worlds and select tracking probabilities with this rule",
+)
 parser.add_argument("--probe_dynamics", choices=["smoke", "full"], help="Run a paired dynamics audit instead of PPO")
 parser.add_argument("--exit_actor", help="Frozen course actor to audit after fitting the short-horizon dynamics model")
 parser.add_argument("--exit_distance", type=float, default=0.9, help="Target distance past the first box for the audit")
@@ -384,6 +395,30 @@ parser.add_argument(
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
+if args.route_preview and (args.actor != "full" or args.tracker or args.distill or args.teacher or args.probe_dynamics):
+    parser.error("Route preview uses the full actor without reference inputs or a teacher")
+if args.stop_practice and not args.full_courses:
+    parser.error("Stop practice needs separate full and practice worlds")
+if args.practice_rule and (
+    not args.full_courses
+    or not args.course_offsets
+    or not args.motion_root
+    or args.allocation != "deficit"
+    or args.allocation_role != "both"
+    or args.shuffle_allocation
+    or args.share != 0.25
+    or args.actor != "full"
+    or args.steps != 10
+    or args.interval % practice.BLOCK
+    or args.log_interval != args.interval
+    or args.radius != 0.3
+    or args.load
+    or args.teacher
+    or args.replay_allocation
+    or args.randomize
+    or args.probe_dynamics
+):
+    parser.error("Paired practice requires the from-scratch G1 course recipe, with matching log and trial intervals")
 if args.exit_match != "pose" and not args.exit_actor:
     parser.error("Descent window selection requires --exit_actor")
 if args.exit_actor and (not args.probe_dynamics or args.contact_grace or not 0.0 < args.exit_distance <= 0.9):
@@ -794,6 +829,9 @@ if args.starts == "frontier":
     transition_gap = zeros(TASKS, WMAX)
     initial_slot = torch.zeros(T, dtype=torch.long, device=DEVICE)
     pending_slot = torch.zeros_like(initial_slot)
+    if args.stop_practice:
+        pending_stop = torch.zeros(T, device=DEVICE, dtype=torch.bool)
+        running_stop = torch.zeros_like(pending_stop)
 
 
 def sgs_weights():
@@ -833,6 +871,13 @@ if args.frozen and EA % (TASKS * len(ladder)):
     parser.error(f"Balanced frozen evaluation requires --eval_envs in multiples of {A * TASKS * len(ladder)}.")
 slot = torch.arange(E, device=DEVICE) % EA
 rung, eval_task = ladder[slot % len(ladder)], (slot // len(ladder)) % TASKS
+paired = None
+if args.practice_rule:
+    observers = TASKS * len(ladder)
+    if observers >= E or (E - observers) % practice.COPIES:
+        parser.error("Reserve one evaluation ladder followed by complete six-world training groups")
+    paired_rows = slice(T + observers, N)
+    observer_mask = slot < observers
 base = {"credit": 1.0 - args.delta, "fixed": args.share, "deficit": args.share}.get(args.schedule, 1.0)
 shares = torch.full((A,), base, device=DEVICE)
 if args.schedule == "credit":
@@ -1060,6 +1105,12 @@ def draw():
         target = torch.minimum(frame + stride[drawn], task[:, 2])
         segment = root_pose[target, :2] - root_pose[frame, :2]
         offset = vary_walk_distance(offset, eligible, segment, sample[:, 0], walk_radius)
+    if args.stop_practice:
+        stop = on_course & (frame + stride[drawn] < task[:, 2]) & (torch.rand(T, device=DEVICE) < 0.5)
+        stop[:full_count] = False
+        if args.starts == "frontier":
+            pending_stop.copy_(stop)
+        task[:, 2] = torch.where(stop, frame + stride[drawn], task[:, 2])
     pending[:T] = write_episodes(task, frame, kind.float(), offset, drawn)
     origin[:T] = tile_origin[task[:, 0]]
     meta["next_task"][:T] = drawn
@@ -1087,6 +1138,8 @@ def start(worlds):
     meta["tile"].copy_(torch.where(worlds, meta["next_tile"], meta["tile"]))
     if args.starts == "frontier":
         initial_slot.copy_(torch.where(worlds[:T], pending_slot, initial_slot))
+        if args.stop_practice:
+            running_stop.copy_(torch.where(worlds[:T], pending_stop, running_stop))
     sgs_running.copy_(torch.where(worlds[:T], sgs_next, sgs_running))
     tracks = (meta["kind"] == 1).float()[:, None]
     if down_windows:
@@ -1097,9 +1150,20 @@ def start(worlds):
     gamma.copy_(tracks[:T, 0] * args.gamma_track + (1.0 - tracks[:T, 0]) * args.gamma_goal)
 
 
+stage = arrays[mdp2.term_state("quantities.course", "stage")].torch
+
+
+def attach_preview(observations):
+    """Give both networks the same route command. The current goal remains unchanged."""
+    if not args.route_preview:
+        return observations
+    preview = practice.route_preview(root_pose, episode, stage)
+    return {name: torch.cat((values, preview), dim=1) for name, values in observations.items()}
+
+
 k = 0  # The iteration, which the training loop advances; the unsafe schedule reads it.
 draw()
-obs = env.reset()[0]
+obs = attach_preview(env.reset()[0])
 start(torch.ones(N, dtype=torch.bool, device=DEVICE))
 learners = []
 for a in range(A):
@@ -1452,6 +1516,20 @@ if args.motion_cost:
     motion_totals = zeros(2)
     print(f"MOTION {motion.reference.shape[1]} frames, horizon {motion.horizon} s, cost {args.motion_cost}")
 
+if args.practice_rule:
+    from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
+
+    if tuple(robot.joint_names[i] for i in moved) != tuple(CSV_JOINTS):
+        raise ValueError("The dynamics model uses CSV joint order")
+    eligible = kind_seen[1].nonzero().flatten()
+    families = torch.where(walking, 0, torch.where(descent, -1, 1))
+    q, v = [arrays[mdp2.term_state(START, key)].torch for key in ("clip_joint_pos", "clip_joint_vel")]
+    reference = torch.cat((q[:, moved], motion.horizon * v[:, moved], pelvis), dim=1)
+    updates = practice.MotionUpdates(learners[0], reference, eligible, T // 4, args.ema)
+    paired = practice.PairedPractice(
+        paired_rows, args.seed, updates, tasks, stride, root_pose, families[eligible], SCALE
+    )
+
 style = None
 if args.style > 0.0:
     # The transitions of the clips: every frame and the next of a clip that a task tracks, not courses' waypoints.
@@ -1517,7 +1595,6 @@ causes = {"terms": zeros(2, len(terminations)), "early": zeros(2, len(EARLY)), "
 # The steps of training worlds whose reward was clipped, and the largest reward magnitude, since the last log row.
 wild = zeros(2)
 evaluation = {name: zeros(A, TASKS, RUNGS) for name in ("episodes", "success", "waypoints")}
-stage = arrays[mdp2.term_state("quantities.course", "stage")].torch
 waypoint_index = rewards.index("waypoint_reached")
 goal_index = rewards.index("goal_reached")
 deadline_index = terminations.index("episode_ended")
@@ -1726,36 +1803,87 @@ def charge_motion_cost(learned, reset):
     motion_totals.add_(torch.stack((error.sum(), valid.sum())))
 
 
+def dynamics_state(rows):
+    """Use the same local coordinates as the training clips."""
+    data = robot.data
+    twist = pelvis_motion(data.root_link_pose_w.torch[rows], data.root_link_vel_w.torch[rows], motion.horizon)
+    q = data.joint_pos.torch[rows][:, moved]
+    v = data.joint_vel.torch[rows][:, moved]
+    return torch.cat((q, motion.horizon * v, twist), dim=1)
+
+
+def reset_trials():
+    """Reset only the trial rows on this step. Use the preceding completed rollouts for the proposal."""
+    if paired.running:
+        paired.finish()
+    proposal = updates.propose(learners[0].head_inputs[0, :full_count])
+    index, task, frame = paired.prepare(full_tasks, proposal, tile_origin)
+    n = len(index)
+    pending[paired_rows] = write_episodes(task, frame, zeros(n), zeros(n, 3), index)
+    origin[paired_rows] = tile_origin[task[:, 0]]
+    meta["next_tile"][paired_rows] = task[:, 0]
+    episode[paired_rows, 6] = 0
+
+
+def take_step(obs, step):
+    """Act in every role and advance the paired experiments on their synchronized clock."""
+    with torch.no_grad():
+        eval_input = evaluation_input(obs["policy"])
+        targets = teacher_actions(obs) if teacher else None
+        tracks = (meta["kind"][:T] == 1).float()
+        if expert is not None:
+            full_obs = obs["critic"][:T, :FULL]
+            labels = expert.actor(expert.obs(full_obs))
+            if tower_expert is None:
+                targets, tracks = labels, torch.ones_like(tracks)
+            else:
+                task = meta["task"][:T]
+                ascent = tower_expert.actor(tower_expert.obs(full_obs))
+                labels = torch.where(tower[task, None], ascent, labels)
+                course = stride[task] > 0
+                if targets is not None:
+                    targets = torch.where(course[:, None], labels, targets)
+                    tracks = torch.where(course, 1.0, tracks)
+                else:
+                    targets, tracks = labels, course.float()
+        for a, ppo in enumerate(learners):
+            imitation = (targets[train[a]], tracks[train[a]]) if targets is not None else (None, None)
+            actions[train[a]] = ppo.act(
+                obs["policy"][train[a]], obs["critic"][train[a]], *imitation, update_stats=not args.frozen
+            )
+            actions[evals[a]] = evaluation_actions(ppo, eval_input, evals[a])
+        if paired is not None:
+            if paired.running:
+                paired.intervene(learners[0], obs["policy"], actions)
+            boundary = k % practice.BLOCK == 0 and step == args.steps - 1
+            if boundary:
+                reset_trials()
+    prepare_finish()
+    control = command()
+    obs, reward, terminated, truncated, _ = env.step(control)
+    if paired is not None:
+        if step < practice.STEPS:
+            updates.observe(step, dynamics_state(slice(0, T)), control[:T] + default_joint_pos)
+        if boundary:
+            paired.start(robot, obs["policy"], terminated | truncated)
+        elif paired.running:
+            tick = (k - 1) % practice.BLOCK * args.steps + step
+            body = dynamics_state(paired_rows) if tick % 3 == 0 else None
+            paired.record(
+                robot.data.root_link_pose_w.torch[paired_rows],
+                stage[paired_rows],
+                (terminated | truncated)[paired_rows],
+                body,
+            )
+    return attach_preview(obs), reward, terminated, truncated
+
+
 def rollout(obs):
     """Collect a rollout: the training worlds explore and feed their learner, the evaluation worlds do neither."""
-    for _ in range(args.steps):
-        with torch.no_grad():
-            eval_input = evaluation_input(obs["policy"])
-            targets = teacher_actions(obs) if teacher else None
-            tracks = (meta["kind"][:T] == 1).float()
-            if expert is not None:
-                full_obs = obs["critic"][:T, :FULL]
-                labels = expert.actor(expert.obs(full_obs))
-                if tower_expert is None:
-                    targets, tracks = labels, torch.ones_like(tracks)
-                else:
-                    task = meta["task"][:T]
-                    ascent = tower_expert.actor(tower_expert.obs(full_obs))
-                    labels = torch.where(tower[task, None], ascent, labels)
-                    course = stride[task] > 0
-                    if targets is not None:
-                        targets = torch.where(course[:, None], labels, targets)
-                        tracks = torch.where(course, 1.0, tracks)
-                    else:
-                        targets, tracks = labels, course.float()
-            for a, ppo in enumerate(learners):
-                imitation = (targets[train[a]], tracks[train[a]]) if targets is not None else (None, None)
-                actions[train[a]] = ppo.act(
-                    obs["policy"][train[a]], obs["critic"][train[a]], *imitation, update_stats=not args.frozen
-                )
-                actions[evals[a]] = evaluation_actions(ppo, eval_input, evals[a])
-        prepare_finish()
-        obs, reward, terminated, truncated, _ = env.step(command())
+    if paired is not None:
+        updates.begin(meta["task"][:T], episode[:T], length[:T], dynamics_state(slice(0, T)))
+    for step in range(args.steps):
+        obs, reward, terminated, truncated = take_step(obs, step)
         # Observation refresh can recompute the course and clear its one-step "advanced" state.
         # The transition retains the exact waypoint bonus that the environment paid for this action.
         waypoint = env.transition.reward_terms.torch[:T, waypoint_index]
@@ -1929,12 +2057,15 @@ def rollout(obs):
         index = (arm[T:] * TASKS + eval_task) * RUNGS + rung
         # With --first_episode, an evaluation world counts its first episode only: later ones would favour the short.
         counted = done[T:] & opening[T:] if args.first_episode else done[T:]
+        if paired is not None:
+            counted = counted & observer_mask
         evaluation["episodes"].view(-1).index_add_(0, index, counted.float())
         evaluation["success"].view(-1).index_add_(0, index, success[T:] * counted)
         evaluation["waypoints"].view(-1).index_add_(0, index, counted * (reached[T:] + success[T:]))
-        trial["episodes"].view(-1).index_add_(0, index, done[T:].float())
-        trial["success"].view(-1).index_add_(0, index, success[T:])
-        trial["waypoints"].view(-1).index_add_(0, index, done[T:] * (reached[T:] + success[T:]))
+        observed = done[T:] if paired is None else counted
+        trial["episodes"].view(-1).index_add_(0, index, observed.float())
+        trial["success"].view(-1).index_add_(0, index, success[T:] * observed)
+        trial["waypoints"].view(-1).index_add_(0, index, observed * (reached[T:] + success[T:]))
         if args.frozen:
             # A long total deadline can require waiting at the finish for more than a minute.
             # Keep a first one-second hold and any subsequent failure separate from terminal success.
@@ -1962,11 +2093,13 @@ def rollout(obs):
             record_failures(segment, ended & ~completed[T:], held, end_flags)
         if args.starts == "frontier":
             passed = (reached[:T] + success[:T]) > 0
-            start_counts[0].index_add_(0, initial_slot, done[:T].float())
-            start_counts[1].index_add_(0, initial_slot, (done[:T] & passed).float())
+            # Stopping by instruction cannot be counted as a failed transition into the next leg.
+            attempt = done[:T] & ~running_stop if args.stop_practice else done[:T]
+            start_counts[0].index_add_(0, initial_slot, attempt.float())
+            start_counts[1].index_add_(0, initial_slot, (attempt & passed).float())
             if args.transition_weight:
                 linked = (reached[:T] + success[:T]) >= 2
-                start_counts[2].index_add_(0, initial_slot, (done[:T] & linked).float())
+                start_counts[2].index_add_(0, initial_slot, (attempt & linked).float())
         if args.starts == "sgs":
             sgs_record(done[:T], success[:T])
         length.mul_(1.0 - done.float())
@@ -2092,6 +2225,8 @@ def schedule(k):
         )
     if matching is not None:
         task_shares[1].copy_(matching.read(fixed_walk=args.fixed_walk))
+    if paired is not None:
+        paired.allocate(task_shares[1], args.practice_rule)
     if args.shuffle_allocation:
         first_role = 1 if matching is not None or args.shuffle_tracking_only else 0
         selected = task_shares[first_role:]
@@ -2126,6 +2261,8 @@ for k in range(1, args.iterations + 1):
     if expert is not None:
         distill_weights(k)
     obs = rollout(obs)
+    if paired is not None:
+        updates.fit(learners[0])
     for a, ppo in enumerate(learners):
         if args.frozen:
             ppo.t = 0
@@ -2186,6 +2323,8 @@ for k in range(1, args.iterations + 1):
         if motion is not None:
             row["motion_error"] = (motion_totals[0] / motion_totals[1].clamp_min(1)).item()
             motion_totals.zero_()
+        if paired is not None:
+            row["practice"] = paired.log()
         if style is not None:
             # The discriminator's mean output on the clips and on the goal worlds, and the goal worlds' style reward.
             row["style"] = {**style.log, "reward": (style_seen[0] / style_seen[1].clamp(min=1.0)).item()}
@@ -2370,7 +2509,7 @@ if args.trace:
         )
     }
     contact_sensor = env.scene["contact_forces"]
-    obs = env.reset()[0]
+    obs = attach_preview(env.reset()[0])
     # The explicit reset starts a new episode in every world, including those mid-stride in the last rollout.
     fresh.fill_(True)
     with torch.no_grad():
@@ -2380,6 +2519,7 @@ if args.trace:
             if args.drive:
                 actions[T:] = teacher_actions(obs, slice(T, N))
             obs, _, terminated, truncated, _ = env.step(command())
+            obs = attach_preview(obs)
             command(terminated | truncated)
             rows["joint_pos"].append(data.joint_pos.torch[T:, moved].clone())
             rows["joint_vel"].append(data.joint_vel.torch[T:, moved].clone())
