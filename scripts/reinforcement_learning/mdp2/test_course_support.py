@@ -114,3 +114,42 @@ def test_recorded_hand_load_requires_the_destination_face_and_an_upward_reaction
     result = measure_leg(edge, points, np.abs(forces), height)
     assert result["supported"] and not result["bilateral"]
     assert result["first_hand"] == 0 and result["first_foot"] is None
+
+
+def test_approach_frame_uses_the_first_placement_edge_and_clears_both_surfaces():
+    from course_starts import align, approach
+
+    box = {"centre": [2, 1, 0.3], "size": [1, 2, 0.6], "yaw": np.pi / 2}
+    pads = np.tile([[1.15, 0.8, 0.64], [1.15, 1.2, 0.64]], (6, 1, 1))
+    pads[:3, :, 2] += 0.2
+    first, source = approach(box, 0.0, pads)
+    assert first == 3
+    np.testing.assert_allclose(source, [1, 1, 0.6, 0, 0.6], atol=1e-6)
+    target = torch.tensor([[2.0, 3, 1.4, 0, 1, 0.57], [2.0, 3, 1.4, 0, 1, 0.63]])
+    shift = align(torch.tensor(source, dtype=torch.float32).expand(2, -1), target)
+    # Turn east to north. A shorter step must clear its higher starting surface.
+    expected = torch.tensor([[3.0, 2, 0.84, np.pi / 2], [3.0, 2, 0.81, np.pi / 2]])
+    torch.testing.assert_close(shift, expected)
+    pads[:, 1, 2] = 1.0
+    assert approach(box, 0.0, pads) is None
+
+
+def test_practice_starts_exclude_full_courses_tracking_evaluation_and_incompatible_heights():
+    from course_starts import PracticeStarts
+
+    # Two compatible source clips, only the second has tracking probability.
+    clips = [(0, 21, 35, 0, 0, 0.55, 0, 0.55), (1, 70, 75, 0, 0, 0.55, 0, 0.55)]
+    geometry = torch.tensor([[0.0, 0, 0.6, 1, 0, 0.52], [0.0, 0, 1.0, 1, 0, 0.65]])
+    output = torch.zeros(300, 5)
+    starts = PracticeStarts(output, clips, geometry, count=256, full=64, seed=41)
+    dest = torch.zeros(256, dtype=torch.long)
+    dest[160:192] = 1
+    starts.draw(dest, torch.arange(256) < 192, torch.tensor([0.0, 1.0]))
+    selected = torch.where(output[:, 0] > 0)[0]
+    assert len(selected) > 0 and (selected >= 64).all() and (selected < 160).all()
+    assert ((output[selected, 0] >= 71) & (output[selected, 0] <= 75)).all()
+    torch.testing.assert_close(output[256:], torch.zeros_like(output[256:]))
+    # Only an actual simulator reset consumes the proposal.
+    starts.start(torch.arange(256) == selected[0])
+    assert starts.running.sum() == 1
+    assert starts.log()["resets"] == [0, 1]

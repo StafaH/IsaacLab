@@ -271,6 +271,9 @@ parser.add_argument(
     "--support_climbs", action="store_true", help="Require loaded wrist support before foot clearance on high ledges"
 )
 parser.add_argument(
+    "--support_starts", action="store_true", help="Initialize some short practices from aligned training approaches"
+)
+parser.add_argument(
     "--ee_lost", type=float, default=0.0, help="Hand or foot height error that ends a tracking episode [m] (0: none)"
 )
 parser.add_argument("--tracker", action="store_true", help="Train a tracker: the policy observes the clip")
@@ -579,6 +582,12 @@ if args.video:
 if args.probe_dynamics:
     reset = cfg.task.events["start_episode"]
     cfg.task.events["start_episode"] = replace(reset, params={**reset.params, "noise": 0.0})
+if args.support_starts:
+    if not args.support_climbs or not args.practice_rule or args.frozen:
+        parser.error("--support_starts requires paired hand-support training")
+    import course_starts
+
+    cfg.task.events["approach"] = course_starts.practice_event(cfg.task.events["start_episode"])
 env = gym.make(TASK, cfg=cfg).unwrapped
 arrays = env.state.arrays
 pending = arrays[mdp2.term_state(START, "pending")].torch
@@ -1046,6 +1055,15 @@ def course_start(index, waypoint):
     return task[:, 1] + stride[index] * torch.minimum(waypoint, (last - 1).clamp(min=0))
 
 
+approaches = None
+if args.support_climbs:
+    ledge_table = course_ledges(MOTIONS_DIR, names, tasks, stride, root_pose)
+if args.support_starts:
+    examples = course_starts.library(MOTIONS_DIR, ROBOT_USD, names, tasks.tolist(), seen.tolist())
+    placement = arrays[mdp2.term_state("events.approach", "placement")].torch
+    approaches = course_starts.PracticeStarts(placement, examples, ledge_table, T, full_count, args.seed)
+
+
 def draw():
     """Write the next episode of every world.
 
@@ -1121,6 +1139,8 @@ def draw():
             pending_stop.copy_(stop)
         task[:, 2] = torch.where(stop, frame + stride[drawn], task[:, 2])
     pending[:T] = write_episodes(task, frame, kind.float(), offset, drawn)
+    if approaches is not None:
+        approaches.draw(torch.minimum(frame + stride[drawn], task[:, 2]), on_course & (kind == 0), task_shares[1])
     origin[:T] = tile_origin[task[:, 0]]
     meta["next_task"][:T] = drawn
     meta["next_kind"][:T] = kind
@@ -1142,6 +1162,8 @@ def draw():
 
 def start(worlds):
     """Give the worlds in the mask ``worlds``, which just reset, the rewards of the kind of their new episode."""
+    if approaches is not None:
+        approaches.start(worlds[:T])
     meta["task"].copy_(torch.where(worlds, meta["next_task"], meta["task"]))
     meta["kind"].copy_(torch.where(worlds, meta["next_kind"], meta["kind"]))
     meta["tile"].copy_(torch.where(worlds, meta["next_tile"], meta["tile"]))
@@ -1694,7 +1716,7 @@ if args.support_climbs:
     support_sensor = env.scene["contact_forces"]
     support_ids = [support_sensor.sensor_names.index(link) for link in CONTACT_LINKS]
     support_links = [body_names.index(link) for link in CONTACT_LINKS]
-    support = ClimbSupport(course_ledges(MOTIONS_DIR, names, tasks, stride, root_pose), T, args.recovery_steps)
+    support = ClimbSupport(ledge_table, T, args.recovery_steps)
 if args.recovery_steps:
     if args.recovery_steps < 0 or not args.progress:
         parser.error("--recovery_steps requires a positive delay and --progress")
@@ -1971,6 +1993,7 @@ def rollout(obs):
                         support_sensor.data.net_normal_forces_w_history.torch[:T, 0, support_ids, 2],
                         reset,
                         waypoint > 0,
+                        approaches.running if approaches is not None else None,
                     )
                     score = score * multiplier[:, None]
                     learned[:T] += args.foot_clearance * placement
@@ -2133,6 +2156,8 @@ def rollout(obs):
             passed = (reached[:T] + success[:T]) > 0
             # Stopping by instruction cannot be counted as a failed transition into the next leg.
             attempt = done[:T] & ~running_stop if args.stop_practice else done[:T]
+            if approaches is not None:
+                attempt = attempt & ~approaches.running
             start_counts[0].index_add_(0, initial_slot, attempt.float())
             start_counts[1].index_add_(0, initial_slot, (attempt & passed).float())
             if args.transition_weight:
@@ -2365,6 +2390,9 @@ for k in range(1, args.iterations + 1):
             row["practice"] = paired.log()
         if support is not None:
             row["climb_support"] = support.log()
+        if approaches is not None:
+            row["approach_resets"] = approaches.log()
+            row["assisted_support"] = support.log(assisted=True)
         if style is not None:
             # The discriminator's mean output on the clips and on the goal worlds, and the goal worlds' style reward.
             row["style"] = {**style.log, "reward": (style_seen[0] / style_seen[1].clamp(min=1.0)).item()}

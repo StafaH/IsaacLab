@@ -103,8 +103,9 @@ class ClimbSupport:
         self.best = table.new_zeros(count, 4)
         self.pending = table.new_zeros(delay, count)
         self.totals = table.new_zeros(6)
+        self.assisted = torch.zeros_like(self.totals)
 
-    def step(self, frame, origin, links, force, reset, advanced):
+    def step(self, frame, origin, links, force, reset, advanced, assisted=None):
         """Return the clearance multiplier and a one-time bonus per hand before either foot lands."""
         edge = self.table[frame]
         active = (edge[:, 5] >= MIN_RISE) & ~reset
@@ -124,7 +125,7 @@ class ClimbSupport:
         gain = (best - self.best).sum(1) / 3
         old, new = self.best[:, 2:], best[:, 2:]
         loaded = (new == 1).any(1)
-        self.totals += torch.stack(
+        events = torch.stack(
             (
                 fresh & active,
                 (best[:, :2].amax(1) > 0.8) & (self.best[:, :2].amax(1) <= 0.8),
@@ -133,7 +134,12 @@ class ClimbSupport:
                 (new == 1).all(1) & (old < 1).any(1),
                 open_hand & pad.any(1),
             )
-        ).sum(1)
+        )
+        if assisted is None:
+            self.totals += events.sum(1)
+        else:
+            self.totals += (events & ~assisted).sum(1)
+            self.assisted += (events & assisted).sum(1)
         self.best.copy_(best)
         self.active.copy_(active)
         # Keep the survival delay, allowing a bent trunk during the reach and support.
@@ -145,9 +151,10 @@ class ClimbSupport:
             gain = paid
         return torch.where(active, loaded.float() / 3, 1.0), gain
 
-    def log(self):
+    def log(self, assisted=False):
         """Count new events within an interval. A leg can straddle two intervals."""
         names = ("eligible", "reached", "touched", "supported", "both", "loaded_frames")
-        values = dict(zip(names, self.totals.long().tolist(), strict=True))
-        self.totals.zero_()
+        totals = self.assisted if assisted else self.totals
+        values = dict(zip(names, totals.long().tolist(), strict=True))
+        totals.zero_()
         return values
