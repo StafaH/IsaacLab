@@ -45,6 +45,7 @@ from score_soles import finish_movement, penetration
 from score_study import (
     allocation_effects,
     check_method,
+    combined_outcomes,
     hold_rates,
     read_family,
     verify_clip_failures,
@@ -330,6 +331,10 @@ def test_combined_course_losses_count_only_attempts_reaching_each_leg():
     losses, exposed = mixed_losses(ends, hits, 4)
     np.testing.assert_array_equal(losses.sum(0), [4, 1, 0, 0, 0, 0, 2])
     np.testing.assert_array_equal(exposed.sum(0), [8, 4, 3, 3, 3, 3, 3])
+    outcomes = combined_outcomes(ends, hits, np.array([0, 1]), 4)
+    np.testing.assert_allclose(outcomes, [[1, 0, 0, 0, 0], [0, 0.25, 0.25, 0.25, 0.25]])
+    with pytest.raises(ValueError, match="tower losses"):
+        combined_outcomes(ends, hits, np.array([1, 0]), 4)
     ends[1, 12, 0], ends[1, 5, 0] = 0, 1
     with pytest.raises(ValueError, match="Inconsistent"):
         mixed_losses(ends, hits, 4)

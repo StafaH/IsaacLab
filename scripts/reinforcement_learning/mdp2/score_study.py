@@ -8,6 +8,7 @@
 Pass the training directory, --seeds 201 202 203 and --methods progress transfer uniform deficit.
 Use --confirmation for .test.json and .mixed_test.json reports from the reserved layouts.
 Use --finish_folder to pair a second set of runs trained through the course deadline.
+Use --breakdown to partition combined outcomes by the first failed stage, including late losses.
 Differences are relative to the first method. Repeated starts stay together within each layout.
 """
 
@@ -16,7 +17,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from score_courses import check_frequency
+from score_courses import check_frequency, mixed_losses
 
 
 def crossed_interval(delta: np.ndarray):
@@ -300,6 +301,40 @@ def allocation_effects(scores: dict[str, np.ndarray]):
         yield "tracking effect vs shuffled under uniform practice", gap
 
 
+def combined_outcomes(ends: np.ndarray, hits: np.ndarray, lost: np.ndarray, starts: int):
+    """Partition all starts without conditioning on survival through the preceding stages."""
+    losses, _ = mixed_losses(ends, hits, starts)
+    if lost.shape != hits.shape or (lost < 0).any() or (lost > losses[:, 6]).any():
+        raise ValueError("Losses after a hold must be a subset of tower losses")
+    up = losses[:, :6:2].sum(1)
+    down = losses[:, 1:6:2].sum(1)
+    return np.column_stack((up, down, losses[:, 6] - lost, lost, hits)) / starts
+
+
+def breakdown(folder: Path, methods: list[str], seeds: list[int], confirmation: bool, *, near=False):
+    """Compare failure stages using common layout and seed indices for all outcomes."""
+    _, rates = collect(folder, methods, seeds, confirmation, near=near)
+    combined = rates["combined_near" if near else "combined"]
+    first = (8700 if confirmation else 8200) + (100 if near else 0)
+    suffix = ("mixed_near" if near else "mixed") + ("_test" if confirmation else "")
+    rows = []
+    for i, method in enumerate(methods):
+        for j, seed in enumerate(seeds):
+            path = folder / f"{method}_s{seed}.{suffix}.json"
+            data = json.loads(path.read_text())
+            (row,) = data["history"]
+            indices = [data["tasks"].index(f"climb_{n} z0.8 course") for n in range(first, first + 24)]
+            lost = []
+            for k in indices:
+                hits = np.rint(32 * np.asarray(row["eval/tasks"][k])[[0, 4]])
+                stable = np.asarray(row["eval/stable_finishes"][k])[[0, 4]]
+                lost.append(round(64 * hold_rates(row, k, hits, stable)[1]))
+            ends = np.asarray(data["ends"])[indices]
+            finished = np.rint(64 * combined[i, j, :, 0])
+            rows.append(combined_outcomes(ends, finished, np.asarray(lost), 64))
+    return np.stack(rows).reshape(len(methods), len(seeds), 24, 5)
+
+
 def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bool):
     """Report per-seed rates and paired differences with descriptive intervals."""
     _, rates = collect(folder, methods, seeds, confirmation)
@@ -351,8 +386,26 @@ if __name__ == "__main__":
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--confirmation", action="store_true")
     parser.add_argument("--finish_folder", type=Path)
+    parser.add_argument("--breakdown", action="store_true")
+    parser.add_argument("--near", action="store_true", help="Use the 52 cm targets in the combined breakdown")
     args = parser.parse_args()
-    if args.finish_folder is None:
+    if args.near and not args.breakdown:
+        parser.error("Use --near with --breakdown")
+    if args.breakdown:
+        if args.finish_folder:
+            parser.error("Give one training folder at a time for the combined breakdown")
+        values = breakdown(args.folder, args.methods, args.seeds, args.confirmation, near=args.near)
+        print(f"Seeds {args.seeds}. All starts. Percentage point changes vs {args.methods[0]}.")
+        print("The four losses and completion sum to 100%. Positive loss changes indicate more failures.")
+        for i, label in enumerate(("Box ascent", "Box descent", "Tower before hold", "After hold", "Completion")):
+            print(label)
+            for name, scores in zip(args.methods, values[..., i], strict=True):
+                delta = 100 * (scores - values[0, ..., i])
+                low, high = crossed_interval(delta)
+                by_seed = " ".join(f"{value:.1%}" for value in scores.mean(1))
+                change = f"{delta.mean():+.1f} [{low:+.1f}, {high:+.1f}]"
+                print(f"  {name} {scores.mean():.1%} by seed {by_seed}, change {change}")
+    elif args.finish_folder is None:
         compare(args.folder, args.methods, args.seeds, args.confirmation)
     else:
         compare_clocks(args.folder, args.finish_folder, args.methods, args.seeds, args.confirmation)
