@@ -100,6 +100,10 @@ if [[ ${VARY_LANDINGS:-0} == 1 ]]; then opts+=(--vary_landings); fi
 if [[ -n ${MOTION_COST:-} ]]; then opts+=(--motion_cost "$MOTION_COST"); fi
 if [[ ${MOTION_ROOT:-0} == 1 ]]; then opts+=(--motion_root); fi
 if [[ -n ${STYLE_WEIGHT:-} ]]; then opts+=(--style "$STYLE_WEIGHT"); fi
+if [[ -n ${PROBE_DYNAMICS:-} ]]; then
+    opts+=(--probe_dynamics "$PROBE_DYNAMICS" --style_scene 0.25)
+    prefix="${prefix}_dynamics_${PROBE_DYNAMICS}"
+fi
 IFS=, read -ra references <<< "$up,$down$walk"
 # Each task gets the same number of complete evaluation ladders.
 eval_worlds=$(( (${#references[@]} + ${#routes[@]}) * 8 ))

@@ -87,6 +87,8 @@ def training_settings(path: Path, seed: int):
         raise ValueError(f"Expected training seed {seed} with the terrain curriculum in {path}")
     config.setdefault("motion_cost", 0.0)
     config.setdefault("motion_root", False)
+    if config.pop("probe_dynamics", None) is not None:
+        raise ValueError(f"Expected a training run, got a dynamics audit in {path}")
     if config.pop("drop_probe", None) is not None or config.pop("drop_distance", None) is not None:
         raise ValueError(f"Unexpected drop probe during training in {path}")
     if config.pop("contact_regions", False):

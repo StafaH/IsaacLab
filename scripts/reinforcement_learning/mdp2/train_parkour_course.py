@@ -330,6 +330,7 @@ parser.add_argument(
     help="Cost per second per rad² from the closest training motion in goal worlds",
 )
 parser.add_argument("--motion_root", action="store_true", help="Match pelvis tilt and velocity with the joint motion")
+parser.add_argument("--probe_dynamics", choices=["smoke", "full"], help="Run a paired dynamics audit instead of PPO")
 parser.add_argument("--style_lr", type=float, default=1.0e-4, help="Learning rate of the style discriminator")
 parser.add_argument(
     "--style_scene",
@@ -378,6 +379,8 @@ parser.add_argument(
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
+if args.probe_dynamics and (not args.out or args.frozen or args.load or args.randomize or args.style_scene <= 0):
+    parser.error("A dynamics audit needs --out, positive --style_scene, no randomization and no checkpoint")
 if args.motion_root and not args.motion_cost:
     parser.error("--motion_root requires --motion_cost")
 if not 0.0 <= args.motion_cost < math.inf or (args.motion_cost and args.frozen):
@@ -520,6 +523,9 @@ if args.video:
 
     cfg.scene.terrain.visual_material = sim_utils.PreviewSurfaceCfg(diffuse_color=(0.55, 0.6, 0.68))
     add_camera(cfg, eye=(3.0, -3.0, 1.2))
+if args.probe_dynamics:
+    reset = cfg.task.events["start_episode"]
+    cfg.task.events["start_episode"] = replace(reset, params={**reset.params, "noise": 0.0})
 env = gym.make(TASK, cfg=cfg).unwrapped
 arrays = env.state.arrays
 pending = arrays[mdp2.term_state(START, "pending")].torch
@@ -1228,6 +1234,67 @@ def scene_vectors(points, tile):
     nearest = step.norm(dim=-1).argmin(dim=-1)
     step = step.gather(2, nearest[..., None, None].expand(-1, -1, 1, 3)).squeeze(2)
     return step * (args.style_scene / step.norm(dim=-1, keepdim=True).clamp(min=args.style_scene))
+
+
+def probe_dynamics():
+    """Measure local action gradients under matched open-loop simulator interventions."""
+    from probe_motion_dynamics import run_probe
+
+    from isaaclab.utils.math import quat_apply_inverse
+
+    from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
+
+    if tuple(robot.joint_names[i] for i in moved) != tuple(CSV_JOINTS):
+        raise ValueError("The dynamics probe expects G1 joint targets in CSV order")
+    sensor = env.scene["contact_forces"]
+    feet = [sensor.sensor_names.index(f"{side}_ankle_roll_link") for side in ("left", "right")]
+    tile = torch.zeros(N, dtype=torch.long, device=DEVICE)
+    data = robot.data
+
+    def state():
+        pose = data.root_link_pose_w.torch
+        body = data.body_link_pose_w.torch[:, STYLE_BODIES, :3] - tile_origin[tile, None]
+        local = quat_apply_inverse(pose[:, None, 3:7], scene_vectors(body, tile))
+        root = pelvis_motion(pose, data.root_link_vel_w.torch, 0.1)
+        return torch.cat(
+            (data.joint_pos.torch[:, moved], 0.1 * data.joint_vel.torch[:, moved], root, local.flatten(1)), 1
+        )
+
+    def initialize(sample):
+        index, frame = sample.T
+        task = tasks[index]
+        tile.copy_(task[:, 0])
+        pending.copy_(write_episodes(task, frame, zeros(N), zeros(N, 3), index))
+        origin.copy_(tile_origin[tile])
+        env.reset()
+        return state()
+
+    def simulate(commands):
+        states, forces = [], []
+        done = torch.zeros(N, device=DEVICE, dtype=torch.bool)
+        for target in commands.unbind(1):
+            _, _, terminated, truncated, _ = env.step(target - default_joint_pos)
+            done |= terminated | truncated
+            states.append(state())
+            forces.append(sensor.data.net_normal_forces_w_history.torch[:, :, feet, 2].abs().amax(1))
+        return torch.stack(states, dim=1), torch.stack(forces, dim=1), done
+
+    q, v, twist = [
+        arrays[mdp2.term_state(START, key)].torch for key in ("clip_joint_pos", "clip_joint_vel", "clip_root_vel")
+    ]
+    reference = torch.cat((q[:, moved], 0.1 * v[:, moved], pelvis_motion(root_pose, twist, 0.1)), dim=1)
+    return run_probe(
+        tasks, names, seen & ~goal_only, N, initialize, simulate, reference, smoke=args.probe_dynamics == "smoke"
+    )
+
+
+if args.probe_dynamics:
+    SCENE = tile_boxes()
+    report = probe_dynamics()
+    with open(args.out, "w") as file:
+        json.dump({"args": vars(args), **report}, file, allow_nan=False)
+    env.close()
+    raise SystemExit
 
 
 def pose_features(joint_pos, body_pos, tile=None, tile_at=None):

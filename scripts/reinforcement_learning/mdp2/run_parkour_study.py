@@ -99,6 +99,7 @@ def run(script: str, *args, log: Path | None = None, **settings):
         "MOTION_COST",
         "MOTION_ROOT",
         "STYLE_WEIGHT",
+        "PROBE_DYNAMICS",
         "WALK_REFERENCES",
         "FINE_PHYSICS",
         "CONTACT_REGIONS",

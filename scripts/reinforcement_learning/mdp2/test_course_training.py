@@ -41,6 +41,7 @@ from course_transfer import (
 from hybrid_ppo import HybridPPO
 from make_course_walks import walk_window
 from parkour_clips import Descent
+from probe_motion_dynamics import BODY, JOINTS, STEPS, interventions, split_frames
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
 from score_identity import verify_goal_practice
 from score_landings import CURVE_CM, approach, contrasts, interpolated_stops
@@ -751,6 +752,30 @@ def test_motion_audit_distinguishes_leaning_back_from_bowing_and_turning():
     rotations = np.array([[0, -s, 0, c], [s, 0, c, 0], [0, s, 0, c], [0, 0, 1, 0]])
     assert backward_lean(rotations[:2]) == 1.0
     assert backward_lean(rotations[2:]) == 0.0
+
+
+def test_dynamics_probe_keeps_recordings_together_and_excludes_reset_transitions():
+    tasks = torch.tensor([[0, 0, 5, 7], [1, 7, 12, 14], [1, 12, 16, 19], [2, 19, 25, 26]])
+    names = ["climb_05 z0.8 up", "climb_00 z0.8 up", "climb_00 z0.8 down", "climb_6400 z0.8 course"]
+    train, test = split_frames(tasks, names, torch.tensor([True, True, True, False]))
+    assert train.tolist() == [[0, 0]]
+    assert test.tolist() == [[1, 7], [2, 12]]
+
+
+def test_model_intervention_has_the_right_sign_and_matches_the_control_budget():
+    # A joint setpoint moves the first joint immediately and persists for later frames.
+    def integrator(state, command):
+        return torch.nn.functional.pad(command.cumsum(1), (0, BODY - JOINTS))
+
+    nominal = torch.zeros(2, STEPS, JOINTS)
+    reference = torch.zeros(2, STEPS, BODY)
+    reference[:, -1, 0] = torch.tensor([1.0, -1.0])
+    branch = interventions((integrator, integrator), None, nominal, reference)
+    assert (branch[0, 1, :, 0] > 0).all() and (branch[1, 1, :, 0] < 0).all()
+    torch.testing.assert_close(branch[:, 0], nominal)
+    torch.testing.assert_close(branch[:, -1], nominal)
+    torch.testing.assert_close(branch[:, 1:-1:2], -branch[:, 2:-1:2])
+    torch.testing.assert_close(branch[:, 1:-1].square().mean((-2, -1)).sqrt(), torch.full((2, 6), 0.025))
 
 
 def test_pelvis_matching_is_invariant_to_course_heading_but_detects_a_backward_lean():
