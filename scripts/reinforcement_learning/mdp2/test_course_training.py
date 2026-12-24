@@ -55,7 +55,7 @@ from score_identity import verify_goal_practice
 from score_landings import CURVE_CM, approach, contrasts, interpolated_stops
 from score_motion import approach_length, backward_lean, sequence_error, sequences
 from score_practice import curriculum, descent_starts
-from score_soles import finish_movement, penetration
+from score_soles import finish_movement, loaded_speeds, penetration
 from score_study import (
     allocation_effects,
     check_method,
@@ -339,6 +339,23 @@ def test_sustained_penetration_requires_the_same_sphere_inside_a_face_after_grac
     deep, sustained = penetration(feet, [box])
     assert np.flatnonzero(deep).tolist() == [11, 12, 14, 15, 16, 17, 18, 19]
     assert np.flatnonzero(sustained).tolist() == [15]
+
+
+def test_loaded_speed_matches_the_same_foot_and_corner_on_a_single_surface():
+    box = {"centre": [2, 0, 0.25], "size": [1, 2, 0.5], "yaw": 0}
+    feet = np.zeros((4, 2, 2, 3))
+    feet[:2, 0, :, 0] = [[0, 0], [0.03, -0.01]]
+    feet[2:, 0, :, 0] = [[2, 2], [2.04, 2.5]]
+    feet[2:, 0, :, 2] = 0.5
+    # Both left corners move on the floor, only one stays on the box. The right foot
+    # alternates between swing and support. No interval can span the step up.
+    loads = np.array([[150, 150], [150, 0], [150, 150], [150, 0]])
+    np.testing.assert_allclose(loaded_speeds(feet, loads, [box], 0.1), [0.2, 0.4])
+    feet[:2, 0, :, 2] = [[0, 0.02], [0.02, 0]]
+    np.testing.assert_allclose(loaded_speeds(feet, loads, [box], 0.1), [0.4])
+    assert not len(loaded_speeds(feet, loads * 0, [box], 0.1))
+    with pytest.raises(ValueError, match="load"):
+        loaded_speeds(feet, -loads, [box], 0.1)
 
 
 def test_solid_boxes_use_each_origin_once_and_keep_the_recorded_layout(tmp_path):

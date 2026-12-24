@@ -28,11 +28,11 @@ def standing_windows(pose: torch.Tensor, top: float, dt: float) -> list[tuple[in
     return list(zip(edges.eq(1).nonzero().flatten().tolist(), edges.eq(-1).nonzero().flatten().tolist(), strict=True))
 
 
-def foot_positions(robot, rows):
-    """Transform each ankle's collision spheres into world coordinates using the authored joint frames."""
+def link_poses(robot, rows, names):
+    """Compute world translation and rotation of named links from G1 CSV poses and authored joint frames."""
     from scipy.spatial.transform import Rotation
 
-    from pxr import Usd, UsdGeom, UsdPhysics
+    from pxr import UsdPhysics
 
     from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
 
@@ -59,11 +59,18 @@ def foot_positions(robot, rows):
         position = origin + parent.apply(joint.GetLocalPos0Attr().Get()) - child.apply(joint.GetLocalPos1Attr().Get())
         return position, child
 
+    return [transform(robot.GetDefaultPrim().GetChild(name).GetPath()) for name in names]
+
+
+def foot_positions(robot, rows):
+    """Transform each ankle's collision spheres into world coordinates using the authored joint frames."""
+    from pxr import Usd, UsdGeom, UsdPhysics
+
     feet = []
     cache = UsdGeom.XformCache()
-    for side in ("left", "right"):
-        foot = robot.GetDefaultPrim().GetChild(f"{side}_ankle_roll_link")
-        position, orientation = transform(foot.GetPath())
+    names = ["left_ankle_roll_link", "right_ankle_roll_link"]
+    for name, (position, orientation) in zip(names, link_poses(robot, rows, names), strict=True):
+        foot = robot.GetDefaultPrim().GetChild(name)
         spheres = []
         for prim in Usd.PrimRange(foot, Usd.TraverseInstanceProxies()):
             if prim.IsA(UsdGeom.Sphere) and prim.HasAPI(UsdPhysics.CollisionAPI):
