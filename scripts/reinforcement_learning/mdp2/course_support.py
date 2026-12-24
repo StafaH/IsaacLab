@@ -206,6 +206,34 @@ class SupportHistory:
         }
 
 
+class SupportedClearance:
+    """Keep the survival delay for swing credit earned with a weight-bearing hand on the ledge.
+
+    At payout the normal recovery check already pays for upright poses. Restore only
+    the foot component it would discard. Waypoints and landing rewards never enter this queue.
+    """
+
+    def __init__(self, delay, count, device):
+        if delay <= 0:
+            raise ValueError("Supported clearance requires a recovery delay")
+        self.pending = torch.zeros(delay, count, device=device)
+        self.totals = self.pending.new_zeros(2)
+
+    def restore(self, swing, pressing, reset, upright):
+        self.pending.masked_fill_(reset[None], 0)
+        due = self.pending[0]
+        restored = torch.where(upright, 0.0, due)
+        self.totals += torch.stack((due.sum(), restored.sum()))
+        self.pending.copy_(self.pending.roll(-1, dims=0))
+        self.pending[-1].copy_(torch.where(pressing & ~reset, swing, 0.0))
+        return restored
+
+    def log(self):
+        due, restored = self.totals.tolist()
+        self.totals.zero_()
+        return {"survived": due, "restored": restored}
+
+
 class ClimbSupport:
     """Split the existing two-foot clearance budget among reaching, loading and stepping.
 
@@ -220,6 +248,7 @@ class ClimbSupport:
         self.mounts = table.new_tensor(PAD_MOUNTS)
         self.foot = torch.zeros(count, device=table.device, dtype=torch.bool)
         self.active = torch.zeros_like(self.foot)
+        self.pressing = torch.zeros_like(self.foot)
         self.streak = table.new_zeros(count, 2)
         self.best = table.new_zeros(count, 4)
         self.pending = table.new_zeros(delay, count)
@@ -250,6 +279,9 @@ class ClimbSupport:
         gain = (best - self.best).sum(1) / 3
         old, new = self.best[:, 2:], best[:, 2:]
         loaded = (new == 1).any(1)
+        # The same hand must have met the duration requirement before foot placement
+        # and still carry an upward reaction while earning clearance credit.
+        self.pressing.copy_(active & (pad & (new == 1)).any(1))
         if self.match is not None:
             state = approach_state(edge, points[:, :2], pelvis - origin, velocity)
             pushing = pad & (active & (open_hand | loaded))[:, None]

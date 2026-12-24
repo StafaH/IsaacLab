@@ -71,18 +71,43 @@ def test_climb_budget_requires_the_same_hand_before_the_first_foot_and_resets_ea
     for pair in [(60, 0), (0, 60), (60, 0), (60, 60)]:
         scale, gain = step(*pair)
         assert scale == 0
+        assert not support.pressing.item()
         total += gain
     scale, gain = step(60, 60)
     assert scale == pytest.approx(1 / 3)
-    total += gain + step(60, 60)[1]
+    assert support.pressing.item()
+    total += gain + step(0, 60)[1]
+    assert support.pressing.item()
+    step()
+    assert not support.pressing.item()
     assert total + 2 * scale == pytest.approx(2)
     assert step(60, 60, 80) == pytest.approx((1 / 3, 0))
     assert step(60, 60, 80, advanced=True) == (0, 0)
+    assert not support.pressing.item()
     assert all(step(60, 60) == (0, 0) for _ in range(4))
     assert step(reset=True) == (1, 0)
     assert step(frame=1) == (1, 0)
     assert support.log()["both"] == 1
     assert support.log()["eligible"] == 0
+
+
+def test_supported_clearance_only_restores_withheld_foot_credit_after_survival():
+    from course_support import SupportedClearance
+
+    delayed = SupportedClearance(2, 4, "cpu")
+    score = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    pressing = torch.tensor([True, True, False, True])
+    reset = torch.tensor([False, False, False, True])
+    upright = torch.tensor([False, True, False, False])
+    idle = torch.zeros_like(pressing)
+    blank = torch.zeros_like(score)
+    torch.testing.assert_close(delayed.restore(score, pressing, idle, idle), blank)
+    torch.testing.assert_close(delayed.restore(blank, idle, reset, idle), blank)
+    restored = delayed.restore(blank, idle, idle, upright)
+    torch.testing.assert_close(restored, torch.tensor([1.0, 0.0, 0.0, 0.0]))
+    torch.testing.assert_close(delayed.restore(blank, idle, idle, idle), blank)
+    assert delayed.log() == {"survived": 3.0, "restored": 1.0}
+    assert delayed.log() == {"survived": 0.0, "restored": 0.0}
 
 
 def test_survival_delay_never_pays_a_new_episode_for_previous_contact():

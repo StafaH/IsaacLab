@@ -49,6 +49,7 @@ from course_support import (
     CONTACT_LINKS,
     ApproachMatch,
     ClimbSupport,
+    SupportedClearance,
     SupportHistory,
     course_ledges,
     support_termination,
@@ -287,6 +288,9 @@ parser.add_argument(
     "--match_approach", action="store_true", help="Match the reach and loaded push to an edge-relative motion sequence"
 )
 parser.add_argument("--lift_starts", action="store_true", help="Include in-progress lifts in short climb practice")
+parser.add_argument(
+    "--supported_clearance", action="store_true", help="Accept loaded hand support for delayed foot lift credit"
+)
 parser.add_argument(
     "--ee_lost", type=float, default=0.0, help="Hand or foot height error that ends a tracking episode [m] (0: none)"
 )
@@ -1745,6 +1749,11 @@ if args.foot_clearance or args.landing:
     best_clearance = zeros(T, 2)
     best_landing = zeros(T, 2)
 support = None
+supported_clearance = None
+if args.supported_clearance:
+    if not args.require_support or args.recovery_credit != "placement":
+        parser.error("Supported clearance needs required support and delayed placement credit")
+    supported_clearance = SupportedClearance(args.recovery_steps, T, DEVICE)
 if args.support_climbs:
     if not args.foot_clearance or not args.full_courses or args.frozen:
         parser.error("--support_climbs requires course training with foot clearance")
@@ -1979,6 +1988,31 @@ def take_step(obs, step):
     return attach_preview(obs), reward, terminated, truncated
 
 
+def delay_course_credit(shaping, gain, waypoint, gap, reset, swing):
+    """Keep the reward for a course transition pending until recovery or confirmed support."""
+    # A dive can cross a waypoint just before a fall. Defer its credit until the robot recovers.
+    # Keep negative progress immediate and clear all unpaid rewards across episode boundaries.
+    course = (gap > 0) & (meta["kind"][:T] == 0) & ~reset
+    if args.recovery_credit == "all":
+        progress_credit = torch.where(course, shaping.clamp_min(0), 0.0)
+    elif args.recovery_credit == "placement":
+        # Keep signed distance feedback immediate. Only foot clearance and landing remain.
+        progress_credit = torch.where(course, (shaping - args.progress * gain).clamp_min(0), 0.0)
+    else:
+        progress_credit = torch.zeros_like(shaping)
+    credit = torch.where(course, progress_credit + waypoint, 0.0)
+    pose = robot.data.root_link_pose_w.torch[:T]
+    up = 1.0 - 2.0 * pose[:, 3:5].square().sum(-1)
+    pending_credit.masked_fill_(reset[None], 0.0)
+    # Remove the paid bonus even on a terminal step, when no credit can be carried forward.
+    shaping = shaping - progress_credit - waypoint + pending_credit[0] * (up > 0.8)
+    if supported_clearance is not None:
+        shaping += supported_clearance.restore(swing, course & support.pressing, reset, up > 0.8)
+    pending_credit.copy_(pending_credit.roll(-1, dims=0))
+    pending_credit[-1].copy_(credit)
+    return shaping
+
+
 def rollout(obs):
     """Collect a rollout: the training worlds explore and feed their learner, the evaluation worlds do neither."""
     if paired is not None:
@@ -2026,6 +2060,7 @@ def rollout(obs):
             gain = torch.where((gain.abs() > 0.15) | (stage[:T] != goal_stage), torch.zeros_like(gain), gain)
             goal_stage.copy_(stage[:T])
             shaping = args.progress * gain * (meta["kind"][:T] == 0).float()
+            swing = None
             if args.foot_clearance or args.landing:
                 # Long courses place a standing target 45-50 cm inside each leading edge. Reward the swing
                 # towards its surface once per foot and ascent. Repeated kicks cannot accumulate credit.
@@ -2052,7 +2087,8 @@ def rollout(obs):
                     score = score * multiplier[:, None]
                     learned[:T] += args.foot_clearance * placement
                 best_clearance.masked_fill_((reset | (waypoint > 0))[:, None], 0.0)
-                shaping += args.foot_clearance * (score - best_clearance).clamp_min(0).sum(1)
+                swing = args.foot_clearance * (score - best_clearance).clamp_min(0).sum(1)
+                shaping += swing
                 best_clearance.copy_(torch.maximum(best_clearance, score))
                 if args.landing:
                     # The floor waypoint is 0.9 m beyond the drop. Reward lowering one foot at a time
@@ -2071,24 +2107,7 @@ def rollout(obs):
                     shaping += args.landing * (landing - best_landing).clamp_min(0).sum(1)
                     best_landing.copy_(torch.maximum(best_landing, landing))
             if args.recovery_steps:
-                # A dive can cross a waypoint just before a fall. Defer its credit until the robot recovers.
-                # Keep negative progress immediate and clear all unpaid rewards across episode boundaries.
-                course = (gap > 0) & (meta["kind"][:T] == 0) & ~reset
-                if args.recovery_credit == "all":
-                    progress_credit = torch.where(course, shaping.clamp_min(0), 0.0)
-                elif args.recovery_credit == "placement":
-                    # Keep signed distance feedback immediate. Only foot clearance and landing remain.
-                    progress_credit = torch.where(course, (shaping - args.progress * gain).clamp_min(0), 0.0)
-                else:
-                    progress_credit = torch.zeros_like(shaping)
-                credit = torch.where(course, progress_credit + waypoint, 0.0)
-                pose = robot.data.root_link_pose_w.torch[:T]
-                up = 1.0 - 2.0 * pose[:, 3:5].square().sum(-1)
-                pending_credit.masked_fill_(reset[None], 0.0)
-                # Remove the paid bonus even on a terminal step, when no credit can be carried forward.
-                shaping = shaping - progress_credit - waypoint + pending_credit[0] * (up > 0.8)
-                pending_credit.copy_(pending_credit.roll(-1, dims=0))
-                pending_credit[-1].copy_(credit)
+                shaping = delay_course_credit(shaping, gain, waypoint, gap, reset, swing)
             if args.hold:
                 # Train stationary balance after the last transition. Leave sparse evaluation rewards unchanged.
                 final = (gap > 0) & (frame == episode[:T, 2]) & ~reset
@@ -2446,6 +2465,8 @@ for k in range(1, args.iterations + 1):
             row["practice"] = paired.log()
         if support is not None:
             row["climb_support"] = support.log()
+        if supported_clearance is not None:
+            row["swing_credit"] = supported_clearance.log()
         if approaches is not None:
             row["approach_resets"] = approaches.log()
             row["assisted_support"] = support.log(assisted=True)

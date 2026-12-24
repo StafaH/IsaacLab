@@ -109,6 +109,7 @@ if [[ ${SUPPORT_STARTS:-0} == 1 ]]; then opts+=(--support_starts); fi
 if [[ ${REQUIRE_SUPPORT:-0} == 1 ]]; then opts+=(--require_support); fi
 if [[ ${MATCH_APPROACH:-0} == 1 ]]; then opts+=(--match_approach); fi
 if [[ ${LIFT_STARTS:-0} == 1 ]]; then opts+=(--lift_starts); fi
+if [[ ${SUPPORTED_CLEARANCE:-0} == 1 ]]; then opts+=(--supported_clearance); fi
 if [[ -n ${STYLE_WEIGHT:-} ]]; then opts+=(--style "$STYLE_WEIGHT"); fi
 grace=10
 if [[ -n ${PROBE_DYNAMICS:-} ]]; then
