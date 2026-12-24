@@ -149,7 +149,7 @@ def score(path: Path, first: int, size: int, *, fine=False):
         f" layouts with a finish {(hits.sum(axis=1) > 0).sum()}/{size},"
         f" counts by layout {hits.sum(axis=1).tolist()}{stable}"
     )
-    if first in (8200, 8300, 8700, 8800, 9400, 9600, 9700) and "ends" in data:
+    if first in (8200, 8300, 8700, 8800, 9400, 9600, 9700, 30200, 30300) and "ends" in data:
         describe_mixed(data, [data["tasks"].index(t) for t in tasks], hits.sum(1), 2 * expected)
     return data["tasks"], data["seen"], args, rates
 
@@ -324,6 +324,9 @@ if __name__ == "__main__":
     parser.add_argument("reports", type=Path, nargs="+")
     split = parser.add_mutually_exclusive_group()
     split.add_argument("--audit", action="store_true")
+    split.add_argument(
+        "--paired_routes", action="store_true", help="Reserved paired-practice courses and landing goals"
+    )
     split.add_argument("--replication", action="store_true")
     split.add_argument("--confirmation", action="store_true", help="Use the second set of 48 layouts")
     split.add_argument("--unified", action="store_true", help="Use the new one-stage confirmation split")
@@ -369,6 +372,9 @@ if __name__ == "__main__":
     if options.dev:
         start, tower_start, count = 6400, 6500, 4
     families = (("Lines", start), ("Towers", tower_start))
+    if options.paired_routes:
+        count = 24
+        families = (("Lines", 30000), ("Towers", 30100), ("Mixed", 30200), ("Mixed with nearer targets", 30300))
     if options.mixed:
         families, count = (("Mixed", 8200),), 24
     if options.mixed_test:

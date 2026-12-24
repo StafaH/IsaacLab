@@ -32,6 +32,11 @@ if [[ ${REPLICATION:-0} == 3 ]]; then
     version=unified_test seed=207 worlds=3136 split=--unified
     sets=lines:8000-8023,towers:8100-8123
     courses=$(seq -s, 8000 8023),$(seq -s, 8100 8123)
+elif [[ ${REPLICATION:-0} == paired_routes ]]; then
+    # New layouts for paired practice. The last two families have identical geometry.
+    version=paired_routes seed=216 worlds=6208 split=--paired_routes iterations=480
+    sets=lines:30000-30023,towers:30100-30123,mixed:30200-30223,mixed_near@0.52+100:30200-30223
+    courses=$(seq -s, 30000 30023),$(seq -s, 30100 30123),$(seq -s, 30200 30223),$(seq -s, 30300 30323)
 elif [[ ${REPLICATION:-0} == walk_test ]]; then
     # Independent layouts for the walking allocation intervention.
     version=walk_test seed=213 worlds=3136 split=--walk_test

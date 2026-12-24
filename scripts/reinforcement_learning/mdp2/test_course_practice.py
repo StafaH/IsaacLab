@@ -5,6 +5,8 @@
 
 """CPU contracts for the paired G1 motion-allocation experiment."""
 
+import numpy as np
+import pytest
 import torch
 from course_practice import (
     MotionUpdates,
@@ -20,6 +22,19 @@ from course_practice import (
 )
 from hybrid_ppo import HybridPPO
 from probe_motion_dynamics import BODY, JOINTS, STEPS
+from score_paired_practice import check_weights
+
+
+def test_audit_distinguishes_a_uniform_warmup_tied_priorities_and_misassigned_credit():
+    priority = np.array([-1, 0, 0])
+    verified = np.array([1, 4, 4]) / 9
+    shuffled = np.array([4, 4, 1]) / 9
+    check_weights("verified", verified, priority)
+    check_weights("shuffled", shuffled, priority)
+    with pytest.raises(ValueError, match="preceding"):
+        check_weights("verified", shuffled, priority)
+    with pytest.raises(ValueError, match="preceding"):
+        check_weights("verified", verified, None)
 
 
 def test_preview_rotates_the_next_leg_and_hides_motion_and_terminal_frames():
