@@ -9,7 +9,15 @@
 import numpy as np
 import pytest
 import torch
-from course_support import APPROACH_FRAMES, ApproachMatch, ClimbSupport, approach_state, ledges, placements
+from course_support import (
+    APPROACH_FRAMES,
+    ApproachMatch,
+    ClimbSupport,
+    SupportHistory,
+    approach_state,
+    ledges,
+    placements,
+)
 from score_hand_support import measure_leg, ordered_support
 
 
@@ -153,6 +161,41 @@ def test_practice_starts_exclude_full_courses_tracking_evaluation_and_incompatib
     starts.start(torch.arange(256) == selected[0])
     assert starts.running.sum() == 1
     assert starts.log()["resets"] == [0, 1]
+
+
+def test_streamed_load_history_matches_independent_windows_across_legs_and_after_reset():
+    # Include simultaneous, staggered and interrupted support, with upper foot loads
+    # closing the window at different times. Only the first episode may contribute.
+    count, steps = 32, 28
+    history = SupportHistory(count, 2, "cpu")
+    rng = np.random.default_rng(36)
+    hands = rng.random((count, steps, 2)) < 0.72
+    feet = rng.random((count, steps)) < 0.08
+    height = rng.normal(size=(count, steps)).cumsum(1).astype(np.float32)
+    edge = torch.tensor([[0, 0, 0, 1, 0, 0.5]]).expand(count, -1)
+    links = torch.zeros(count, 4, 7)
+    links[:, :, 0] = 0.1
+    links[:, :, 2] = 0.04
+    links[:, :, 6] = 1
+    force = torch.zeros(count, 4)
+    live = torch.ones(count, dtype=torch.bool)
+    for t in range(steps):
+        force[:, :2] = torch.from_numpy(hands[:, t]) * 70.0
+        force[:, 2] = torch.from_numpy(feet[:, t]) * 200.0
+        history.observe(live, torch.full((count,), t // 14), edge, links, force, torch.from_numpy(height[:, t]))
+    for _ in range(5):
+        history.observe(~live, torch.zeros(count), edge, links, force.fill_(90.0), torch.zeros(count))
+    assert history.previous.eq(1).all()
+    for i in range(count):
+        for leg in range(2):
+            window = slice(14 * leg, 14 * (leg + 1))
+            pads = hands[i, window]
+            expected = ordered_support(pads, feet[i, window], height[i, window], pads * 70.0)
+            actual = history.values[i, leg]
+            for j, key in enumerate(
+                ("touched", "supported", "bilateral", "support_intervals", "supported_rise_m", "peak_hand_n"), 1
+            ):
+                assert actual[j] == pytest.approx(float(expected[key]), abs=1.0e-5)
 
 
 def test_approach_alignment_is_invariant_to_course_heading_and_translation():

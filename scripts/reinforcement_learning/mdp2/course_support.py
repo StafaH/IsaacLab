@@ -21,6 +21,7 @@ PAD_RADIUS = 0.04
 LOAD = 50.0  # N, the same threshold as hand tracking
 SAMPLES = 3
 CONTACT_LINKS = ("left_wrist_yaw_link", "right_wrist_yaw_link", "left_ankle_roll_link", "right_ankle_roll_link")
+PAD_MOUNTS = ((0.0415, 0.003, 0.0), (0.0415, -0.003, 0.0))
 APPROACH_FRAMES = 18  # 0.6 s on each side of the first demonstrated reach, sampled at 30 Hz.
 
 
@@ -146,6 +147,65 @@ class ApproachMatch:
         return gain
 
 
+class SupportHistory:
+    """Measure ordered support in every first-episode evaluation without retaining whole trajectories."""
+
+    fields = ("rise", "touched", "supported", "bilateral", "intervals", "lift", "peak")
+
+    def __init__(self, count, legs, device):
+        self.values = torch.zeros(count, legs, len(self.fields), device=device)
+        self.mounts = self.values.new_tensor(PAD_MOUNTS)
+        self.worlds = torch.arange(count, device=device)
+        self.previous = torch.full_like(self.worlds, -1)
+        self.foot = torch.zeros(count, device=device, dtype=torch.bool)
+        self.streak = torch.zeros(count, 2, dtype=torch.long, device=device)
+        self.height = self.values.new_zeros(count, SAMPLES - 1)
+
+    def observe(self, live, stage, edge, links, force, height):
+        """Use the same pre-step poses and signed loads as the independent USD reconstruction."""
+        leg = stage.long().clamp_max(self.values.shape[1] - 1)
+        fresh = leg != self.previous
+        self.previous.copy_(torch.where(live, leg, self.previous))
+        active = live & (edge[:, 5] >= MIN_RISE)
+        centers = pad_centers(links[:, :2], self.mounts)
+        points = torch.cat((centers, links[:, 2:, :3]), dim=1)
+        _, pad, foot = placements(points, edge, force)
+        self.foot.copy_((self.foot & ~fresh) | foot)
+        self.streak.masked_fill_(fresh[:, None], 0)
+        before = (self.streak >= SAMPLES).any(1)
+        # A qualifying pressure interval can continue after landing, but cannot start then.
+        valid = active[:, None] & pad & (~self.foot[:, None] | (self.streak >= SAMPLES))
+        self.streak.copy_(torch.where(valid, self.streak + 1, 0))
+        qualified = self.streak >= SAMPLES
+        loaded = qualified.any(1)
+        # The first qualifying window contributes all its intervals. Adjacent windows
+        # overlap, including when the other hand qualifies, so count only the last one.
+        start = torch.where(before, self.height[:, -1], self.height[:, 0])
+        delta = torch.where(loaded, height - start, 0.0)
+        self.height.copy_(self.height.roll(-1, dims=1))
+        self.height[:, -1] = height
+        row = self.values[self.worlds, leg]
+        row[:, 0] = torch.where(active, edge[:, 5], row[:, 0])
+        row[:, 1] = torch.maximum(row[:, 1], (valid.any(1) & ~self.foot).float())
+        row[:, 2] = torch.maximum(row[:, 2], loaded.float())
+        row[:, 3] = torch.maximum(row[:, 3], qualified.all(1).float())
+        row[:, 4] += loaded * torch.where(before, 1, SAMPLES - 1)
+        row[:, 5] += delta
+        row[:, 6] = torch.maximum(row[:, 6], torch.where(active, force[:, :2].amax(1), 0.0))
+        self.values[self.worlds, leg] = row
+
+    def export(self, task, rung, success, stable):
+        return {
+            "support_fields": np.array(self.fields),
+            "support_values": self.values.cpu().numpy(),
+            "support_task": task.cpu().numpy(),
+            "support_rung": rung.cpu().numpy(),
+            "support_last": self.previous.cpu().numpy(),
+            "support_success": success.cpu().numpy(),
+            "support_stable": stable.cpu().numpy(),
+        }
+
+
 class ClimbSupport:
     """Split the existing two-foot clearance budget among reaching, loading and stepping.
 
@@ -157,7 +217,7 @@ class ClimbSupport:
         self.table = table
         self.missed = missed
         self.match = match
-        self.mounts = table.new_tensor([[0.0415, 0.003, 0.0], [0.0415, -0.003, 0.0]])
+        self.mounts = table.new_tensor(PAD_MOUNTS)
         self.foot = torch.zeros(count, device=table.device, dtype=torch.bool)
         self.active = torch.zeros_like(self.foot)
         self.streak = table.new_zeros(count, 2)

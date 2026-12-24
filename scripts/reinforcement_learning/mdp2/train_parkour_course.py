@@ -45,7 +45,14 @@ from course_outcomes import (
     set_drop_targets,
     stillness,
 )
-from course_support import CONTACT_LINKS, ApproachMatch, ClimbSupport, course_ledges, support_termination
+from course_support import (
+    CONTACT_LINKS,
+    ApproachMatch,
+    ClimbSupport,
+    SupportHistory,
+    course_ledges,
+    support_termination,
+)
 from course_transfer import (
     CourseLadder,
     CourseTransfer,
@@ -408,6 +415,7 @@ parser.add_argument(
 parser.add_argument(
     "--course_trace", help="Record the first replica of each start during a frozen first-episode course evaluation"
 )
+parser.add_argument("--support_audit", action="store_true", help="Record loaded climbs from all course replicas")
 parser.add_argument(
     "--lead_in", type=float, default=0.0, help="Signed approach offset along the reverse goal heading [m]"
 )
@@ -1688,10 +1696,17 @@ if args.course_trace:
     trace_contact_ids = [trace_sensor.sensor_names.index(link) for link in CONTACT_LINKS]
     trace_vertical = []
     trace_length = torch.zeros(replicas, dtype=torch.long, device=DEVICE)
-    trace_success = torch.zeros(replicas, dtype=torch.bool, device=DEVICE)
+    trace_success = torch.zeros(E, dtype=torch.bool, device=DEVICE)
     trace_stable = torch.zeros_like(trace_success)
     trace_flags = torch.zeros(replicas, len(terminations), dtype=torch.bool, device=DEVICE)
     trace_frames = []
+if args.support_audit:
+    if not args.course_trace or not np.isclose(env.step_dt, 1 / 30):
+        parser.error("--support_audit requires --course_trace at 30 Hz")
+    support_history = SupportHistory(E, WMAX, DEVICE)
+    audit_links = [body_names.index(link) for link in CONTACT_LINKS]
+    audit_table = course_ledges(MOTIONS_DIR, names, tasks, stride, root_pose)
+    audit_origin = tile_origin[tasks[eval_task, 0]]
 if args.drop_audit:
     boundary = geometry[eval_task, :3] + tile_origin[tasks[eval_task, 0]]
     drops = DropHistory(boundary[:, :2], geometry[eval_task, 3:], boundary[:, 2])
@@ -1835,6 +1850,18 @@ def prepare_finish():
         vertical = trace_sensor.data.net_normal_forces_w_history.torch[recorded, 0, trace_contact_ids, 2]
         trace_vertical.append(vertical.masked_fill(~opening[recorded, None], torch.nan))
         trace_length.add_(opening[recorded])
+    if args.support_audit:
+        frame = torch.minimum(episode[T:, 0] + episode[T:, 11] * (stage[T:] + 1), episode[T:, 2])
+        edge = audit_table[frame.long()]
+        edge[:, :3] += audit_origin
+        support_history.observe(
+            opening[T:],
+            stage[T:],
+            edge,
+            robot.data.body_link_pose_w.torch[T:, audit_links, :7],
+            trace_sensor.data.net_normal_forces_w_history.torch[T:, 0, trace_contact_ids, 2],
+            robot.data.root_link_pose_w.torch[T:, 2],
+        )
     if args.drop_audit:
         feet = robot.data.body_link_pose_w.torch[T:, foot_links, :3]
         loads = drop_sensor.data.net_normal_forces_w_history.torch[T:, :, foot_sensors, 2].abs().amax(dim=1)
@@ -2164,8 +2191,8 @@ def rollout(obs):
             evaluation["speed"].view(-1, 2).index_add_(0, index, finish_motion.finish(counted & stable))
             if args.course_trace:
                 terminal = counted[:replicas]
-                trace_success.logical_or_(terminal & completed[recorded])
-                trace_stable.logical_or_(terminal & stable[:replicas])
+                trace_success.logical_or_(counted & completed[T:])
+                trace_stable.logical_or_(counted & stable)
                 trace_flags.logical_or_(terminal[:, None] & end_flags[recorded])
             # Where and how the evaluation episodes on courses end: on the segment after the waypoint they last
             # reached, and at the goal, out of time, or early (a fall, or off the tile).
@@ -2535,7 +2562,7 @@ for k in range(1, args.iterations + 1):
             ppo.watch.zero_()
 print(f"TRAIN {time.perf_counter() - begin:.1f} s, graphs {env.num_graphs}")
 if args.course_trace:
-    if opening[recorded].any():
+    if opening[slice(T, None) if args.support_audit else recorded].any():
         raise RuntimeError("Incomplete course trace. Increase evaluation iterations to cover every deadline.")
     np.savez_compressed(
         args.course_trace,
@@ -2543,8 +2570,8 @@ if args.course_trace:
         vertical_forces=torch.stack(trace_vertical).cpu().numpy(),
         vertical_links=np.array(CONTACT_LINKS),
         length=trace_length.cpu().numpy(),
-        success=trace_success.cpu().numpy(),
-        stable=trace_stable.cpu().numpy(),
+        success=trace_success[:replicas].cpu().numpy(),
+        stable=trace_stable[:replicas].cpu().numpy(),
         terms=trace_flags.cpu().numpy(),
         term_names=np.array(terminations),
         joint_names=np.array([robot.joint_names[joint] for joint in moved]),
@@ -2553,6 +2580,7 @@ if args.course_trace:
         eval_task=eval_task[:replicas].cpu().numpy(),
         rung=rung[:replicas].cpu().numpy(),
         step_dt=env.step_dt,
+        **(support_history.export(eval_task, rung, trace_success, trace_stable) if args.support_audit else {}),
     )
 if args.save:
     torch.save(learners[0].agent.state_dict(), args.save)

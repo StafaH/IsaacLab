@@ -120,6 +120,7 @@ if [[ $2 == prepare ]]; then
 fi
 : "${PARKOUR_ROBOT_USD:?}"
 if [[ -n ${COURSE_TRACE:-} ]]; then audit+=(--course_trace "$COURSE_TRACE"); fi
+if [[ ${SUPPORT_AUDIT:-0} == 1 ]]; then audit+=(--support_audit); fi
 if [[ ${CONTACT_REGIONS:-0} == 1 ]]; then audit+=(--contact_regions); fi
 if [[ ${SOLID_BOXES:-0} == 1 ]]; then audit+=(--solid_boxes); fi
 if [[ ${ROUTE_PREVIEW:-0} == 1 ]]; then audit+=(--route_preview); fi

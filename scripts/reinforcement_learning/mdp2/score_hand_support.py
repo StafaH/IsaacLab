@@ -17,7 +17,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from course_support import CONTACT_LINKS, LOAD, MIN_RISE, PAD_RADIUS, SAMPLES, ledges
+from course_support import CONTACT_LINKS, LOAD, MIN_RISE, PAD_RADIUS, SAMPLES, SupportHistory, ledges
 from parkour_clips import link_poses
 
 
@@ -59,6 +59,62 @@ def measure_leg(edge, points, vertical, height):
     hands = on_top & (np.abs(delta[:, :2, 2] - PAD_RADIUS) < 0.03) & (vertical[:, :2] >= LOAD)
     feet = (forward[:, 2:] > -0.14) & (np.abs(delta[:, 2:, 2]) < 0.16) & (vertical[:, 2:] >= LOAD)
     return ordered_support(hands, feet.any(1), height, vertical[:, :2])
+
+
+def all_starts(path, motions):
+    """Report all initial trials, including failed approaches that never encounter a tall step."""
+    data = np.load(path)
+    if "support_values" not in data or tuple(data["support_fields"]) != SupportHistory.fields:
+        raise ValueError("Record the evaluation with --support_audit")
+    tasks, rung = data["support_task"], data["support_rung"]
+    last, success, values = data["support_last"], data["support_success"], data["support_values"]
+    stable = data["support_stable"]
+    if not np.isfinite(values).all() or (last < 0).any() or not np.isclose(data["step_dt"], 1 / 30):
+        raise ValueError("Expected complete 30 Hz contact records")
+    rows = []
+    for task, name in enumerate(data["task_names"]):
+        clip, level, kind = name.split()
+        if kind != "course":
+            continue
+        layout = json.loads((motions / f"{clip}_{level}.json").read_text())
+        route = layout["course"]
+        points = np.loadtxt(motions / f"{clip}_{level}.csv", delimiter=",")
+        poses = points[route["first"] :: route["stride"]][: route["waypoints"]]
+        required = np.flatnonzero(ledges(layout, poses)[1:, 5] >= MIN_RISE)
+        for i in np.flatnonzero(tasks == task):
+            if rung[i] not in (0, 4):
+                raise ValueError("Expected nominal and displaced full-course starts")
+            legs = np.flatnonzero(values[i, :, 0])
+            if not np.array_equal(legs, required[required <= last[i]]):
+                raise ValueError(f"Recorded ledges disagree with geometry on {name}, trial {i}")
+            attempts = []
+            for leg in legs:
+                rise, touched, supported, both, intervals, lift, peak = values[i, leg]
+                attempts.append(
+                    {
+                        "leg": int(leg),
+                        "height_m": float(rise),
+                        "cleared": bool(last[i] > leg or success[i]),
+                        "touched": bool(touched),
+                        "supported": bool(supported),
+                        "bilateral": bool(both),
+                        "support_intervals": int(intervals),
+                        "supported_rise_m": float(lift),
+                        "peak_hand_n": float(peak),
+                    }
+                )
+            rows.append(
+                {
+                    "world": int(i),
+                    "layout": int(clip.split("_")[1]),
+                    "rung": int(rung[i]),
+                    "finished": bool(success[i]),
+                    "stable": bool(stable[i]),
+                    "required": int(len(required)),
+                    "attempts": attempts,
+                }
+            )
+    return rows
 
 
 def check_trace(path, motions, robot):
@@ -129,7 +185,11 @@ if __name__ == "__main__":
     parser.add_argument("motions", type=Path)
     parser.add_argument("robot", type=Path)
     parser.add_argument("traces", type=Path, nargs="+")
+    parser.add_argument("--all_starts", action="store_true", help="Report all first episodes from --support_audit")
     args = parser.parse_args()
-    robot = Usd.Stage.Open(str(args.robot))
-    reports = {str(path): check_trace(path, args.motions, robot) for path in args.traces}
+    if args.all_starts:
+        reports = {str(path): all_starts(path, args.motions) for path in args.traces}
+    else:
+        robot = Usd.Stage.Open(str(args.robot))
+        reports = {str(path): check_trace(path, args.motions, robot) for path in args.traces}
     print(json.dumps(reports, indent=2, allow_nan=False))
