@@ -6,6 +6,7 @@
 
 """CPU checks for credit assignment when one learner serves several parkour objectives."""
 
+import hashlib
 import json
 import runpy
 import sys
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import run_parkour_study as study
 import torch
 from course_matching import HeightMatching, clip_step
 from course_outcomes import (
@@ -460,6 +462,37 @@ def drop_report():
     )
     row = {"eval/episodes": [[1, 1, 0, 0, 0]] * 48, "eval/tasks": [[1, 0]] * 48, "eval/drop_arrivals": [1] * 48}
     return dict(args=args, tasks=tasks, history=[row], seen=[False] * 48, ends=[[[0, 0, 0], [1, 0, 1]]] * 48)
+
+
+def test_reserved_pair_uses_frozen_weights_and_isolates_drop_commands(tmp_path, monkeypatch):
+    policy = tmp_path / "braking/scratch/deficit_s222.pt"
+    policy.parent.mkdir(parents=True)
+    policy.write_bytes(b"last")
+    manifest = {str(policy.relative_to(tmp_path)): hashlib.sha256(policy.read_bytes()).hexdigest()}
+    (tmp_path / "frozen.json").write_text(json.dumps(manifest))
+    monkeypatch.setenv("DROP_DISTANCE", "0.7")
+    monkeypatch.setenv("FINE_PHYSICS", "1")
+    monkeypatch.setenv("VARY_LANDINGS", "1")
+    calls = []
+
+    def record(command, *, env, **kwargs):
+        assert str(policy) in command
+        assert "FINE_PHYSICS" not in env and "VARY_LANDINGS" not in env
+        calls.append((env["REPLICATION"], env.get("DROP_DISTANCE")))
+
+    monkeypatch.setattr(study.subprocess, "run", record)
+    study.evaluate(tmp_path, "braking", "deficit", 222, True)
+    assert calls == [
+        ("3", None),
+        ("mixed_test", None),
+        ("mixed_near_test", None),
+        ("drops_test", None),
+        ("drops_test", "0.52"),
+        ("drops_test", "0.11"),
+    ]
+    policy.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Changed checkpoint"):
+        study.evaluate(tmp_path, "braking", "deficit", 222, True)
 
 
 def test_fine_diagnostic_cannot_replace_standard_course_evaluation(tmp_path):
