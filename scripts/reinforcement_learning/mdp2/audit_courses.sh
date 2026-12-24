@@ -9,7 +9,7 @@
 set -euo pipefail
 scripts=$(dirname "$0")
 # Set REPLICATION=1 during preparation and scoring for 24 independent layouts per family.
-cap=() audit=()
+cap=() audit=() scoring=()
 iterations=400 ladder=0,4 deadline=total
 version=v36 seed=103 worlds=1088 split=--audit
 sets=lines:560-567,towers:570-577
@@ -80,6 +80,15 @@ elif [[ ${REPLICATION:-0} == dev || ${REPLICATION:-0} == scratch ]]; then
     if [[ $2 == prepare ]]; then exec bash "$scripts/unified_parkour.sh" "$1" prepare; fi
 fi
 export PARKOUR_MOTIONS="$1/$version/motions" PARKOUR_TILE=24 PARKOUR_SIM_DT=0.0083333333 PARKOUR_DECIMATION=4
+# Supplementary development check. Keep one action every 1/30 s and the original geometry.
+if [[ ${FINE_PHYSICS:-0} == 1 ]]; then
+    if [[ ${REPLICATION:-0} != mixed && ${REPLICATION:-0} != drops ]]; then
+        echo "Use the finer timestep only for development combined or single-drop evaluations" >&2
+        exit 2
+    fi
+    export PARKOUR_SIM_DT=0.004166666667 PARKOUR_DECIMATION=8
+    scoring+=(--fine_physics)
+fi
 if [[ $2 == prepare ]]; then
     uv run --no-sync python "$scripts/make_long_courses.py" "$1/v20/motions" "$PARKOUR_MOTIONS" 24 \
         "$sets" "${cap[@]}"
@@ -95,4 +104,4 @@ uv run --no-sync python "$scripts/train_parkour_course.py" \
     --clips 5 --levels 0.8 --goals up --courses "$courses" --holdout_clips "$courses" --segment 12 --deadline "$deadline" \
     --load "$2" --seed "$seed" --share 0 --num_envs 64 --eval_envs "$worlds" --ladder "$ladder" --first_episode --frozen \
     --iterations "$iterations" --log_interval "$iterations" --out "$3" "${audit[@]}"
-uv run --no-sync python "$scripts/score_courses.py" "$split" "$3"
+uv run --no-sync python "$scripts/score_courses.py" "$split" "${scoring[@]}" "$3"

@@ -20,6 +20,14 @@ import numpy as np
 from score_approach import paired_delta
 
 
+def check_frequency(report: dict, path: Path, fine: bool):
+    """Keep 240 Hz diagnostics separate. Only older standard reports can lack timing metadata."""
+    if fine or "physics_dt" in report or "step_dt" in report:
+        physics_dt = 1 / (240 if fine else 120)
+        if not np.isclose(report.get("physics_dt", 0), physics_dt) or not np.isclose(report.get("step_dt", 0), 1 / 30):
+            raise ValueError(f"Unexpected physics or control frequency in {path}")
+
+
 def mixed_losses(ends: np.ndarray, hits: np.ndarray, starts: int):
     """Count first failures and exposures on three crossings followed by a variable-length tower.
 
@@ -90,9 +98,10 @@ def finish_speeds(row, indices, counts):
     return f", mean speed during held finishes (m/s) root {root:.3f}, ankles {ankles:.3f}"
 
 
-def score(path: Path, first: int, size: int):
+def score(path: Path, first: int, size: int, *, fine=False):
     """Read one balanced report with a single terminal log interval."""
     data = json.loads(path.read_text())
+    check_frequency(data, path, fine)
     args = data["args"]
     if not (args["frozen"] and args["first_episode"] and args["ladder"] == "0,4" and len(data["history"]) == 1):
         raise ValueError(f"{path} requires one frozen log interval covering first episodes on ladder 0,4")
@@ -145,9 +154,10 @@ def score(path: Path, first: int, size: int):
     return data["tasks"], data["seen"], args, rates
 
 
-def score_drops(path: Path, *, confirmation=False):
+def score_drops(path: Path, *, confirmation=False, fine=False):
     """Compare identical one-box layouts at two heights, separating ascent from descent."""
     data = json.loads(path.read_text())
+    check_frequency(data, path, fine)
     args = data["args"]
     if not (args["frozen"] and args["first_episode"] and args["ladder"] == "0,1" and len(data["history"]) == 1):
         raise ValueError(f"{path} requires frozen first episodes from the floor and box")
@@ -328,7 +338,10 @@ if __name__ == "__main__":
         "--arrival_pair", action="store_true", help="Matched descent clock with and without action memory"
     )
     split.add_argument("--descent_study", action="store_true", help="Four paired drop reports with training logs")
+    parser.add_argument("--fine_physics", action="store_true", help="Require the 240 Hz development diagnostic")
     options = parser.parse_args()
+    if options.fine_physics and not (options.mixed or options.drops):
+        parser.error("Use --fine_physics only on development mixed courses and drops")
     if options.arrival_pair:
         score_arrival_pair(options.reports)
         raise SystemExit(0)
@@ -337,7 +350,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if options.drops or options.drops_test:
         for report in options.reports:
-            score_drops(report, confirmation=options.drops_test)
+            score_drops(report, confirmation=options.drops_test, fine=options.fine_physics)
         raise SystemExit(0)
     start, count = (560, 8) if options.audit else (460, 4)
     tower_start = start + 10
@@ -358,7 +371,7 @@ if __name__ == "__main__":
         families, count = (("Mixed with nearer targets", 8800 if options.mixed_near_test else 8300),), 24
     for family, number in families:
         print(family)
-        reference = score(options.reports[0], number, count)
+        reference = score(options.reports[0], number, count, fine=options.fine_physics)
         for report in options.reports[1:]:
-            result = score(report, number, count)
+            result = score(report, number, count, fine=options.fine_physics)
             paired_delta(reference, result)

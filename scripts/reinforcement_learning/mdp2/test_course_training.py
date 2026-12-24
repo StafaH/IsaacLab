@@ -46,6 +46,7 @@ from score_study import (
     allocation_effects,
     check_method,
     hold_rates,
+    read_family,
     verify_clip_failures,
     verify_matching,
     verify_uniform_practice,
@@ -454,6 +455,16 @@ def drop_report():
     )
     row = {"eval/episodes": [[1, 1, 0, 0, 0]] * 48, "eval/tasks": [[1, 0]] * 48, "eval/drop_arrivals": [1] * 48}
     return dict(args=args, tasks=tasks, history=[row], seen=[False] * 48, ends=[[[0, 0, 0], [1, 0, 1]]] * 48)
+
+
+def test_fine_diagnostic_cannot_replace_standard_course_evaluation(tmp_path):
+    path = tmp_path / "fine.json"
+    path.write_text(json.dumps(dict(args={}, physics_dt=1 / 240, step_dt=1 / 30)))
+    with pytest.raises(ValueError, match="frequency"):
+        read_family(path, "policy.pt", set(), range(1))
+    path.write_text(json.dumps(dict(args={}, physics_dt=1 / 240, step_dt=1 / 60)))
+    with pytest.raises(ValueError, match="frequency"):
+        read_family(path, "policy.pt", set(), range(1), fine=True)
 
 
 def test_reserved_drops_reject_development_footprints_and_restarted_clocks(tmp_path, drop_report):

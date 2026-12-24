@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from score_courses import check_frequency
 
 
 def crossed_interval(delta: np.ndarray):
@@ -201,10 +202,11 @@ def hold_rates(row, i, hits, stable):
     return [settled.sum() / 64, lost.sum() / 64]
 
 
-def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range, *, with_holds=False):
+def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range, *, with_holds=False, fine=False):
     """Average nominal and displaced starts equally after checking first-episode and safety settings."""
     report = json.loads(path.read_text())
     config = report["args"]
+    check_frequency(report, path, fine)
     if not config["frozen"] or not config["first_episode"] or config["ladder"] != "0,4":
         raise ValueError(f"Expected frozen first episodes from both starts in {path}")
     if Path(config["load"]).name != checkpoint or config["deadline"] != "total" or config["segment"] != 12:

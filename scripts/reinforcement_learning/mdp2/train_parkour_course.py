@@ -2050,7 +2050,15 @@ for k in range(1, args.iterations + 1):
             temporary = f"{args.out}.{os.getpid()}.tmp"
             with open(temporary, "w") as file:
                 json.dump(
-                    {"args": vars(args), "tasks": names, "seen": seen.tolist(), "history": history, "trials": trials}
+                    {
+                        "args": vars(args),
+                        "physics_dt": cfg.sim.dt,
+                        "step_dt": env.step_dt,
+                        "tasks": names,
+                        "seen": seen.tolist(),
+                        "history": history,
+                        "trials": trials,
+                    }
                     | (
                         {"ends": ends.tolist(), "terms": terminations, "failure_terms": failure_terms.tolist()}
                         if args.frozen
