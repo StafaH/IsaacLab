@@ -87,6 +87,7 @@ case "$method" in
     # Restore uniform goal probabilities after shuffling. Only tracking assignments change.
     deficit_clips_shuffled) opts=(--allocation deficit --allocation_role clips --shuffle_allocation) ;;
     deficit_clips_balanced) opts=(--allocation deficit --allocation_role clips --preserve_walk_share) ;;
+    deficit_tracking_shuffled) opts=(--allocation deficit --shuffle_allocation --shuffle_tracking_only) ;;
     *_clips|*_practice) opts=(--allocation "${method%_*}" --allocation_role "${method##*_}") ;;
     *_shuffled) opts=(--allocation "${method%_*}" --shuffle_allocation) ;;
     *_goal) share=0; opts=(--allocation "${method%_*}") ;;

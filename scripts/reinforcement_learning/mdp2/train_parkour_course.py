@@ -133,6 +133,11 @@ parser.add_argument(
     help="Adapt task sampling in these training worlds and keep the other role uniform",
 )
 parser.add_argument(
+    "--shuffle_tracking_only",
+    action="store_true",
+    help="Keep adaptive goal practice intact when shuffling failure-based tracking probabilities",
+)
+parser.add_argument(
     "--shuffle_allocation",
     action="store_true",
     help="Randomly reassign adaptive probabilities each interval. With height, shuffle only the tracking probabilities",
@@ -392,6 +397,10 @@ if args.allocation == "height" and (not args.course_offsets or args.allocation_r
     parser.error("Height matching requires a course ladder, both allocation roles and tracking worlds")
 if args.fixed_walk and (args.allocation != "height" or args.shuffle_allocation):
     parser.error("Fixed walking probabilities require height matching without shuffling")
+if args.shuffle_tracking_only and not (
+    args.allocation == "deficit" and args.allocation_role == "both" and args.shuffle_allocation and args.share
+):
+    parser.error("Shuffling tracking alone requires --shuffle_allocation with failure sampling in both roles")
 if args.preserve_walk_share and (
     args.allocation != "deficit" or args.allocation_role != "clips" or args.shuffle_allocation or not args.share
 ):
@@ -1891,10 +1900,10 @@ def schedule(k):
         )
     if matching is not None:
         task_shares[1].copy_(matching.read(fixed_walk=args.fixed_walk))
-        if args.shuffle_allocation:
-            task_shares[1:].copy_(shuffle_allocation(task_shares[1:], kind_seen[1:], shuffle_rng))
-    elif args.shuffle_allocation:
-        task_shares.copy_(shuffle_allocation(task_shares, kind_seen, shuffle_rng))
+    if args.shuffle_allocation:
+        first_role = 1 if matching is not None or args.shuffle_tracking_only else 0
+        selected = task_shares[first_role:]
+        selected.copy_(shuffle_allocation(selected, kind_seen[first_role:], shuffle_rng))
     elif args.preserve_walk_share:
         task_shares[1].copy_(preserve_walk_share(task_shares[1], kind_seen[1], walking))
     if args.allocation_role != "both":

@@ -42,6 +42,7 @@ from hybrid_ppo import HybridPPO
 from make_course_walks import walk_window
 from parkour_clips import Descent
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
+from score_identity import verify_goal_practice
 from score_landings import CURVE_CM, approach, contrasts, interpolated_stops
 from score_practice import curriculum, descent_starts
 from score_soles import finish_movement, penetration
@@ -85,6 +86,44 @@ def test_walk_share_preserves_failure_odds_and_excludes_unavailable_references()
     check_method("deficit_clips_balanced", dict(config, preserve_walk_share=True))
     with pytest.raises(ValueError, match="preserve_walk_share"):
         check_method("deficit_clips_balanced", config)
+
+
+def test_tracking_shuffle_keeps_goal_probabilities_and_uses_remaining_waypoints(tmp_path):
+    config = dict(allocation="deficit", allocation_role="both", shuffle_allocation=True, share=0.25)
+    with pytest.raises(ValueError, match="shuffle_tracking_only"):
+        check_method("deficit_tracking_shuffled", config)
+    check_method("deficit_tracking_shuffled", dict(config, shuffle_tracking_only=True))
+    for number in (1, 2):
+        (tmp_path / f"climb_{number}_z0.8.json").write_text(json.dumps({"course": {"waypoints": 5}}))
+
+    def block(i, goals):
+        return {
+            "iteration": i,
+            "terrain_levels": [0, 0],
+            "task_shares": [goals, [1, 0, 0]],
+            "eval/episodes": [[1] * 5] * 3,
+            "eval/tasks": [[0, 0, 0, 0, 1], [0] * 5, [0] * 5],
+            "eval/waypoints": [[0] * 5, [2, 1.5, 1, 0.5, 2], [0] * 5],
+        }
+
+    run = {
+        "args": dict(
+            gate=False,
+            course_credit="waypoints",
+            interval=1,
+            log_interval=1,
+            smooth=0.5,
+            course_offsets="0",
+            full_courses="1,2",
+        ),
+        "tasks": ["a walk", "climb_1 z0.8 course", "climb_2 z0.8 course"],
+        "seen": [True] * 3,
+        "history": [block(1, [1 / 3] * 3), block(2, [0.55 / 2.4, 0.8 / 2.4, 1.05 / 2.4])],
+    }
+    verify_goal_practice(run, tmp_path)
+    run["history"][1]["task_shares"][0].reverse()
+    with pytest.raises(ValueError, match="adaptive goal weights at update 2"):
+        verify_goal_practice(run, tmp_path)
 
 
 def test_clip_only_shuffling_preserves_uniform_practice_and_excludes_reserved_tasks():

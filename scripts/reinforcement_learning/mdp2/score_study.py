@@ -46,6 +46,7 @@ def check_method(method: str, config: dict):
         "clips",
         "clips_balanced",
         "clips_shuffled",
+        "tracking_shuffled",
         "practice",
         "shuffled",
         "static",
@@ -56,21 +57,22 @@ def check_method(method: str, config: dict):
         raise ValueError(f"Unknown condition {method}")
     if variant == "static" and rule != "height":
         raise ValueError(f"Unknown static condition {method}")
-    if variant == "clips_balanced" and rule != "deficit":
-        raise ValueError(f"Unknown walking allocation condition {method}")
+    if variant in ("clips_balanced", "tracking_shuffled") and rule != "deficit":
+        raise ValueError(f"Unknown tracking allocation condition {method}")
     if rule == "height" and variant not in ("", "shuffled", "static"):
         raise ValueError(f"Unknown height matching condition {method}")
     expected = {
         "allocation": rule,
         "allocation_role": "clips" if variant.startswith("clips") else "practice" if variant == "practice" else "both",
         "preserve_walk_share": variant == "clips_balanced",
-        "shuffle_allocation": variant in ("shuffled", "clips_shuffled"),
+        "shuffle_allocation": variant in ("shuffled", "clips_shuffled", "tracking_shuffled"),
+        "shuffle_tracking_only": variant == "tracking_shuffled",
         "fixed_walk": variant == "static",
         "share": 0.0 if variant == "goal" else 0.25,
         "quiet_finish": variant == "stop",
         "vary_walk_distance": variant == "walk",
     }
-    optional = {"quiet_finish", "vary_walk_distance", "fixed_walk", "preserve_walk_share"}
+    optional = {"quiet_finish", "vary_walk_distance", "fixed_walk", "preserve_walk_share", "shuffle_tracking_only"}
     for key, value in expected.items():
         if config.get(key, False if key in optional else None) != value:
             raise ValueError(f"Incorrect {key} for {method}")
@@ -255,6 +257,7 @@ def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range, 
     if config.pop("contact_regions", False):
         raise ValueError(f"Use standard evaluations for the main comparison in {path}")
     interventions = (
+        "shuffle_tracking_only",
         "quiet_finish",
         "vary_walk_distance",
         "fixed_walk",

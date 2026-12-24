@@ -41,6 +41,16 @@ elif [[ ${REPLICATION:-0} == walk_mixed_test ]]; then
     version=walk_mixed_test seed=214 worlds=1600 split=--walk_mixed_test iterations=480
     sets=mixed:9400-9423
     courses=$(seq -s, 9400 9423)
+elif [[ ${REPLICATION:-0} == identity || ${REPLICATION:-0} == identity_near ]]; then
+    # Paired combined routes for testing clip identity with adaptive goal sampling.
+    version=identity seed=215 worlds=1600 split=--identity iterations=480
+    sets=mixed:9600-9623
+    courses=$(seq -s, 9600 9623)
+    if [[ $REPLICATION == identity_near ]]; then
+        version=identity_near split=--identity_near
+        sets=mixed_near@0.52+100:9600-9623
+        courses=$(seq -s, 9700 9723)
+    fi
 elif [[ ${REPLICATION:-0} == mixed || ${REPLICATION:-0} == mixed_near ]]; then
     # Six line legs plus four climbs and up to three turns need 4,680 control steps at 30 Hz.
     version=unified_mixed seed=208 worlds=1600 split=--mixed iterations=480

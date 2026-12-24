@@ -149,7 +149,7 @@ def score(path: Path, first: int, size: int, *, fine=False):
         f" layouts with a finish {(hits.sum(axis=1) > 0).sum()}/{size},"
         f" counts by layout {hits.sum(axis=1).tolist()}{stable}"
     )
-    if first in (8200, 8300, 8700, 8800, 9400) and "ends" in data:
+    if first in (8200, 8300, 8700, 8800, 9400, 9600, 9700) and "ends" in data:
         describe_mixed(data, [data["tasks"].index(t) for t in tasks], hits.sum(1), 2 * expected)
     return data["tasks"], data["seen"], args, rates
 
@@ -329,6 +329,8 @@ if __name__ == "__main__":
     split.add_argument("--unified", action="store_true", help="Use the new one-stage confirmation split")
     split.add_argument("--walk_test", action="store_true", help="Walking allocation follow-up on lines and towers")
     split.add_argument("--walk_mixed_test", action="store_true", help="Walking allocation follow-up on mixed routes")
+    split.add_argument("--identity", action="store_true", help="Tracking assignment on mixed routes")
+    split.add_argument("--identity_near", action="store_true", help="Tracking assignment with closer targets")
     split.add_argument("--dev", action="store_true", help="Use the one-stage development split")
     split.add_argument("--mixed", action="store_true", help="Use continuous crossings followed by a tower")
     split.add_argument("--mixed_test", action="store_true", help="Reserved combined courses for confirmation")
@@ -373,6 +375,8 @@ if __name__ == "__main__":
         families, count = (("Mixed", 8700),), 24
     if options.walk_mixed_test:
         families, count = (("Mixed", 9400),), 24
+    if options.identity or options.identity_near:
+        families, count = (("Mixed", 9700 if options.identity_near else 9600),), 24
     if options.mixed_near or options.mixed_near_test:
         families, count = (("Mixed with nearer targets", 8800 if options.mixed_near_test else 8300),), 24
     for family, number in families:
