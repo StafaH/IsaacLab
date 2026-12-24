@@ -44,7 +44,7 @@ from parkour_clips import Descent
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
 from score_identity import verify_goal_practice
 from score_landings import CURVE_CM, approach, contrasts, interpolated_stops
-from score_motion import approach_length, sequence_error, sequences
+from score_motion import approach_length, backward_lean, sequence_error, sequences
 from score_practice import curriculum, descent_starts
 from score_soles import finish_movement, penetration
 from score_study import (
@@ -743,6 +743,14 @@ def test_motion_audit_compares_whole_intervals_and_separates_arrival_from_the_ho
     frames[1, 3] = 1
     frames[3, 0] = 1
     assert approach_length(frames, np.zeros((3, 3))) == 2
+
+
+def test_motion_audit_distinguishes_leaning_back_from_bowing_and_turning():
+    # Twenty degrees backward at two headings, then a bow and a turn on the spot.
+    c, s = np.cos(np.deg2rad(10)), np.sin(np.deg2rad(10))
+    rotations = np.array([[0, -s, 0, c], [s, 0, c, 0], [0, s, 0, c], [0, 0, 1, 0]])
+    assert backward_lean(rotations[:2]) == 1.0
+    assert backward_lean(rotations[2:]) == 0.0
 
 
 def test_pelvis_matching_is_invariant_to_course_heading_but_detects_a_backward_lean():

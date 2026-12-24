@@ -51,7 +51,14 @@ def approach_length(frames, waypoints):
     return int(arrived.argmax()) if arrived.any() else len(frames)
 
 
-def summarize(joints, names, bank):
+def backward_lean(quat: np.ndarray):
+    """Fraction of frames with the pelvis forward axis more than 15 degrees above horizontal."""
+    x, y, z, w = quat.T
+    forward_z = 2 * (x * z - w * y)
+    return float((forward_z > np.sin(np.deg2rad(15))).mean())
+
+
+def summarize(joints, names, bank, quat):
     """Keep temporal similarity, range excursions and actual movement separate."""
     if not len(joints):
         raise ValueError("Expected at least one pose")
@@ -69,7 +76,9 @@ def summarize(joints, names, bank):
         "shoulder_over_90": float((np.abs(angles[:, shoulders]) > 90).any(1).mean()),
         "wrist_over_80": float((np.abs(angles[:, wrists]) > 80).any(1).mean()),
         "both_hips_out_20": float(spread.mean()),
+        "pelvis_back_15": backward_lean(quat),
         "joint_rad_s": float(np.abs(np.diff(joints, axis=0)).mean() * 30) if len(joints) > 1 else None,
+        "joint_rad_s2": float(np.abs(np.diff(joints, n=2, axis=0)).mean() * 900) if len(joints) > 2 else None,
     }
 
 
@@ -99,8 +108,10 @@ def audit(path, courses, names, bank):
                 "rung": int(data["rung"][i]),
                 "success": bool(data["success"][i]),
                 "arrived": end < len(sample),
-                "approach": summarize(sample[:end, columns], names, bank),
-                "hold": summarize(sample[-30:, columns], names, bank) if data["stable"][i] else None,
+                "approach": summarize(sample[:end, columns], names, bank, sample[:end, 3:7]),
+                "hold": (
+                    summarize(sample[-30:, columns], names, bank, sample[-30:, 3:7]) if data["stable"][i] else None
+                ),
             }
         )
     if not rows:
