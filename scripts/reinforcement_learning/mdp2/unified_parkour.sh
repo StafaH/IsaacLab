@@ -93,23 +93,32 @@ case "$method" in
     *_goal) share=0; opts=(--allocation "${method%_*}") ;;
     *) exit 2 ;;
 esac
-IFS=, read -ra routes <<< "$courses"
 if [[ ${SOLID_BOXES:-0} == 1 ]]; then opts+=(--solid_boxes); fi
 if [[ ${FINISH_CLOCK:-0} == 1 ]]; then opts+=(--finish_clock); fi
 if [[ ${VARY_LANDINGS:-0} == 1 ]]; then opts+=(--vary_landings); fi
 if [[ -n ${MOTION_COST:-} ]]; then opts+=(--motion_cost "$MOTION_COST"); fi
 if [[ ${MOTION_ROOT:-0} == 1 ]]; then opts+=(--motion_root); fi
 if [[ -n ${STYLE_WEIGHT:-} ]]; then opts+=(--style "$STYLE_WEIGHT"); fi
+grace=10
 if [[ -n ${PROBE_DYNAMICS:-} ]]; then
     opts+=(--probe_dynamics "$PROBE_DYNAMICS" --style_scene 0.25)
     prefix="${prefix}_dynamics_${PROBE_DYNAMICS}"
+    if [[ -n ${EXIT_ACTOR:-} ]]; then
+        exits=$(seq -s, 8200 8223)
+        courses+=",$exits"
+        dev+=",$exits"
+        grace=0
+        opts+=(--exit_actor "$EXIT_ACTOR" --exit_distance "${EXIT_DISTANCE:-0.9}")
+        prefix+="_exit_${EXIT_DISTANCE:-0.9}"
+    fi
 fi
+IFS=, read -ra routes <<< "$courses"
 IFS=, read -ra references <<< "$up,$down$walk"
 # Each task gets the same number of complete evaluation ladders.
 eval_worlds=$(( (${#references[@]} + ${#routes[@]}) * 8 ))
 uv run --no-sync python "$scripts/train_parkour_course.py" \
     --gains stiff --residual_rad 0.5 --ema 0.5 --damping 0.1 --hidden 512 256 128 --actor full --root_height world \
-    --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --hard 1 --impact_limit 1500 --contact_grace 10 \
+    --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --hard 1 --impact_limit 1500 --contact_grace "$grace" \
     --clips "$clips" --levels 0.8 --goals up,down --up_clips "$up" --down_clips "$down" --down_start top \
     --courses "$courses" --holdout_clips "$dev" --full_courses "$full" --course_offsets "${offsets}0" --share "$share" \
     --segment 12 --deadline segment --action_rate 0.1 --power 0.3 --starts frontier --transition_weight 3 \

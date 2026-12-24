@@ -41,6 +41,7 @@ from course_transfer import (
 from hybrid_ppo import HybridPPO
 from make_course_walks import walk_window
 from parkour_clips import Descent
+from probe_course_exits import balanced_indices, corrections, descent_windows, summarize_exits
 from probe_motion_dynamics import BODY, JOINTS, STEPS, interventions, split_frames
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
 from score_identity import verify_goal_practice
@@ -760,6 +761,58 @@ def test_dynamics_probe_keeps_recordings_together_and_excludes_reset_transitions
     train, test = split_frames(tasks, names, torch.tensor([True, True, True, False]))
     assert train.tolist() == [[0, 0]]
     assert test.tolist() == [[1, 7], [2, 12]]
+
+
+def test_exit_replays_keep_only_available_approaches_and_do_not_reweight_missing_layouts():
+    valid = torch.tensor([False, True, False, True, True, False, False, True, False])
+    picks, used = balanced_indices(valid, layouts=3, capacity=6)
+    assert used == 3
+    assert picks[:used].tolist() == [3, 1, 4]
+    assert len(picks) == 6 and valid[picks].all()
+
+
+def test_exit_scoring_keeps_interrupted_trials_for_success_and_weights_layouts_equally():
+    interrupted = torch.zeros(3, 2, 4, dtype=torch.bool)
+    interrupted[0, 0, 1] = True
+    error = torch.ones(3, 2, 4)
+    error[0] = 100
+    error[1:, :, 1] = 0.5
+    stopped = torch.zeros_like(interrupted)
+    stopped[:, 0, 0] = True
+    stopped[1:, 0, 1] = True
+    stopped[1:, 0, 3] = True
+    data = {
+        "approaches": 12,
+        "eligible": 3,
+        "layouts": [8200, 8201, 8201],
+        "branches": ["nominal", "gradient", "opposite", "repeat"],
+        "interrupted": interrupted.tolist(),
+        "tracking_error": error.tolist(),
+        "stopped": stopped.tolist(),
+        "continued": stopped.tolist(),
+    }
+    score = summarize_exits({"exits": data, "args": {"probe_dynamics": "full"}})
+    assert score["interrupted"] == 1 and score["relative_tracking_error"][1] == 0.5
+    assert score["stopped"]["effect"] == -0.25
+    assert score["stopped"]["repeat_disagreement"] == pytest.approx(1 / 3)
+    assert score["continued"]["effect"] == 0
+
+
+def test_exit_correction_replays_the_same_action_sequence_for_stopping_and_continuing():
+    tasks = torch.tensor([[0, 0, 5, 7], [1, 7, 12, 14]])
+    sequence = torch.zeros(14, BODY)
+    sequence[8:, 0] = 1.0
+    frames, bank = descent_windows(tasks, torch.tensor([False, True]), sequence)
+
+    def model(state, command):
+        return torch.nn.functional.pad(command, (0, BODY - JOINTS))
+
+    nominal = torch.zeros(1, STEPS, JOINTS)
+    controls, future, match = corrections(model, torch.zeros(1, BODY), nominal, bank)
+    assert frames[match].item() == 7 and future[0, :, 0].eq(1).all()
+    torch.testing.assert_close(controls[:4], controls[4:])
+    torch.testing.assert_close(controls[0], controls[3])
+    assert controls[1, :, 0].gt(0).all() and controls[2, :, 0].lt(0).all()
 
 
 def test_model_intervention_has_the_right_sign_and_matches_the_control_budget():

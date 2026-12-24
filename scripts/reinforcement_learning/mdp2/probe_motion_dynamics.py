@@ -189,7 +189,7 @@ def run_probe(tasks, names, eligible, count, reset, simulate, reference, *, smok
     batches, updates = (2, 3) if smoke else (32, 1200)
     states, commands = collect(train, count, reset, simulate, future, batches)
     models = fit_predictors(states, commands, updates)
-    return {
+    report = {
         "branches": BRANCHES,
         "updates": updates,
         "training_sources": sorted({names[i].split()[0] for i in train[:, 0].unique().tolist()}),
@@ -199,6 +199,7 @@ def run_probe(tasks, names, eligible, count, reset, simulate, reference, *, smok
         "test_frames": test[:, 1].tolist(),
         **evaluate(test, count, reset, simulate, future, models),
     }
+    return report, models[0]
 
 
 def summarize(report):

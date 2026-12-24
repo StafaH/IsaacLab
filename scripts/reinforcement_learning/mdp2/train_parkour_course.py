@@ -331,6 +331,8 @@ parser.add_argument(
 )
 parser.add_argument("--motion_root", action="store_true", help="Match pelvis tilt and velocity with the joint motion")
 parser.add_argument("--probe_dynamics", choices=["smoke", "full"], help="Run a paired dynamics audit instead of PPO")
+parser.add_argument("--exit_actor", help="Frozen course actor to audit after fitting the short-horizon dynamics model")
+parser.add_argument("--exit_distance", type=float, default=0.9, help="Target distance past the first box for the audit")
 parser.add_argument("--style_lr", type=float, default=1.0e-4, help="Learning rate of the style discriminator")
 parser.add_argument(
     "--style_scene",
@@ -379,6 +381,8 @@ parser.add_argument(
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
+if args.exit_actor and (not args.probe_dynamics or args.contact_grace or not 0.0 < args.exit_distance <= 0.9):
+    parser.error("Exit audit requires a dynamics probe, no grace period and a distance in (0, 0.9]")
 if args.probe_dynamics and (not args.out or args.frozen or args.load or args.randomize or args.style_scene <= 0):
     parser.error("A dynamics audit needs --out, positive --style_scene, no randomization and no checkpoint")
 if args.motion_root and not args.motion_cost:
@@ -1236,6 +1240,69 @@ def scene_vectors(points, tile):
     return step * (args.style_scene / step.norm(dim=-1, keepdim=True).clamp(min=args.style_scene))
 
 
+@torch.no_grad()
+def audit_exits(model, state, tile, reference):
+    """Use an actor only for frozen evaluation. The dynamics model never trains on its actions."""
+    import probe_course_exits as exits
+    from probe_motion_dynamics import STEPS
+
+    ppo = learners[0]
+    ppo.agent.load_state_dict(torch.load(args.exit_actor, map_location=DEVICE, weights_only=True))
+    ppo.agent.eval()
+    course_stage = arrays[mdp2.term_state("quantities.course", "stage")].torch
+    layouts = torch.tensor([names.index(f"climb_{i} z0.8 course") for i in range(8200, 8224)], device=DEVICE)
+    if seen[layouts].any():
+        raise ValueError("Expected the 24 development layouts to be excluded from training")
+    landing = tasks[layouts, 1] + 2 * stride[layouts]
+    heading = torch.nn.functional.normalize(root_pose[landing, :2] - root_pose[landing - stride[layouts], :2], dim=1)
+    edge = root_pose[landing, :2] - 0.9 * heading + tile_origin[tasks[layouts, 0], :2]
+    root_pose[landing, :2] += (args.exit_distance - 0.9) * heading
+
+    def schedule(layout, start_offset, stop):
+        index = layouts[layout]
+        task = tasks[index].clone()
+        task[:, 2] = torch.where(stop, task[:, 1] + 2 * stride[index], task[:, 2])
+        tile.copy_(task[:, 0])
+        pending.copy_(write_episodes(task, task[:, 1] + start_offset * stride[index], zeros(N), zeros(N, 3), index))
+        origin.copy_(tile_origin[tile])
+
+    layout = torch.arange(N, device=DEVICE) % len(layouts)
+    schedule(layout, 0, torch.zeros_like(layout, dtype=torch.bool))
+    start, valid, snapshots, controls = exits.capture(
+        env, ppo.policy, robot, course_stage, state, edge[layout], heading[layout], SCALE, args.ema
+    )
+    copies = 2 * len(exits.BRANCHES)
+    chosen, used = exits.balanced_indices(valid, len(layouts), N // copies)
+    nominal = controls[start[chosen, None] + torch.arange(STEPS, device=DEVICE), chosen[:, None]] + default_joint_pos
+    frames, candidates = exits.descent_windows(tasks, seen & descent, reference)
+    commands, future, match = exits.corrections(model, snapshots["state"][chosen], nominal, candidates)
+    repeated = layout[chosen].repeat_interleave(copies)
+    schedule(repeated, 1, torch.arange(N, device=DEVICE) % copies < len(exits.BRANCHES))
+    exits.restore(env, robot, snapshots, chosen, copies)
+    target = root_pose[landing[repeated], :3] + tile_origin[tile]
+    result = exits.outcomes(
+        env,
+        ppo.policy,
+        robot,
+        course_stage,
+        state,
+        commands,
+        future.repeat_interleave(copies, 0),
+        target,
+        default_joint_pos,
+        SCALE,
+        args.ema,
+    )
+    return {
+        "branches": exits.BRANCHES,
+        "layouts": (layout[chosen[:used]] + 8200).tolist(),
+        "eligible": int(valid.sum()),
+        "approaches": N,
+        "frames": frames[match[:used]].tolist(),
+        **{key: value.reshape(-1, 2, len(exits.BRANCHES))[:used].tolist() for key, value in result.items()},
+    }
+
+
 def probe_dynamics():
     """Measure local action gradients under matched open-loop simulator interventions."""
     from probe_motion_dynamics import run_probe
@@ -1283,9 +1350,12 @@ def probe_dynamics():
         arrays[mdp2.term_state(START, key)].torch for key in ("clip_joint_pos", "clip_joint_vel", "clip_root_vel")
     ]
     reference = torch.cat((q[:, moved], 0.1 * v[:, moved], pelvis_motion(root_pose, twist, 0.1)), dim=1)
-    return run_probe(
+    report, model = run_probe(
         tasks, names, seen & ~goal_only, N, initialize, simulate, reference, smoke=args.probe_dynamics == "smoke"
     )
+    if args.exit_actor:
+        report["exits"] = audit_exits(model, state, tile, reference)
+    return report
 
 
 if args.probe_dynamics:

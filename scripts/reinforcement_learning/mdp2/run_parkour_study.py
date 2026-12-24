@@ -100,6 +100,8 @@ def run(script: str, *args, log: Path | None = None, **settings):
         "MOTION_ROOT",
         "STYLE_WEIGHT",
         "PROBE_DYNAMICS",
+        "EXIT_ACTOR",
+        "EXIT_DISTANCE",
         "WALK_REFERENCES",
         "FINE_PHYSICS",
         "CONTACT_REGIONS",
