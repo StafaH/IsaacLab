@@ -342,6 +342,9 @@ parser.add_argument(
 )
 parser.add_argument("--motion_root", action="store_true", help="Match pelvis tilt and velocity with the joint motion")
 parser.add_argument(
+    "--motion_ladder", action="store_true", help="Raise the goal-world motion cost with the height curriculum"
+)
+parser.add_argument(
     "--motion_envelope", action="store_true", help="Charge the worst posture deviation beyond the training clip ranges"
 )
 parser.add_argument("--route_preview", action="store_true", help="Show the actor the leg after its current target")
@@ -1552,6 +1555,8 @@ if args.motion_cost:
     )
     motion_totals = zeros(2)
     print(f"MOTION {motion.reference.shape[1]} frames, horizon {motion.horizon} s, cost {args.motion_cost}")
+if args.motion_ladder and (motion is None or terrain_ladder is None):
+    parser.error("--motion_ladder requires --motion_cost and a course height curriculum")
 
 if args.practice_rule:
     from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
@@ -1848,7 +1853,8 @@ def charge_motion_cost(learned, reset):
         data = robot.data
         pelvis = pelvis_motion(data.root_link_pose_w.torch[:T], data.root_link_vel_w.torch[:T], motion.horizon)
     error = motion.error(robot.data.joint_pos.torch[:T, moved], robot.data.joint_vel.torch[:T, moved], valid, pelvis)
-    learned[:T] -= args.motion_cost * env.step_dt * error
+    weight = terrain_ladder.height_fraction() if args.motion_ladder else 1.0
+    learned[:T] -= args.motion_cost * env.step_dt * weight * error
     motion_totals.add_(torch.stack((error.sum(), valid.sum())))
 
 
@@ -2385,6 +2391,8 @@ for k in range(1, args.iterations + 1):
         }
         if motion is not None:
             row["motion_error"] = (motion_totals[0] / motion_totals[1].clamp_min(1)).item()
+            if args.motion_ladder:
+                row["motion_weight"] = args.motion_cost * terrain_ladder.height_fraction().item()
             motion_totals.zero_()
         if paired is not None:
             row["practice"] = paired.log()

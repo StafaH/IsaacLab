@@ -1148,13 +1148,19 @@ def test_course_ladder_advances_each_family_only_from_its_current_routes():
     routes = torch.tensor([[0, 1], [2, 3], [4, 5]])
     eligible = torch.tensor([[True] * 6 + [False], [False] * 7])
     ladder = CourseLadder(routes, torch.tensor([False] * 5 + [True, False]), eligible)
+    assert ladder.height_fraction().item() == 0
     torch.testing.assert_close(ladder.routes(), torch.tensor([0, 1]))
     assert ladder.mask()[0].tolist() == [True, True, True, True, False, False, False]
     ladder.record(ladder.routes(), torch.ones(2), torch.tensor([0.5, 0.25]))
     ladder.advance()
     torch.testing.assert_close(ladder.routes(), torch.tensor([2, 1]))
+    assert ladder.height_fraction().item() == 0.25
     assert ladder.mask()[0].tolist() == [True, True, True, True, True, False, False]
     # A late finish at level zero and an unfinished tower episode cannot promote either family.
     ladder.record(routes[0], torch.tensor([1.0, 0.0]), torch.ones(2))
     ladder.advance()
     torch.testing.assert_close(ladder.routes(), torch.tensor([2, 1]))
+    for _ in range(3):
+        ladder.record(ladder.routes(), torch.ones(2), torch.ones(2))
+        ladder.advance()
+    assert ladder.height_fraction().item() == 1

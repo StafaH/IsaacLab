@@ -172,6 +172,10 @@ class CourseLadder:
         """Training tasks for the next resets, preserving the family assigned to each world."""
         return self.stages[self.level[self.family], self.columns]
 
+    def height_fraction(self):
+        """Mean fraction of the two height curricula completed, independent of route counts."""
+        return self.level.float().mean() / max(1, len(self.stages) - 1)
+
     def record(self, tasks, ended, progress):
         """Exclude episodes still in flight from earlier, easier levels."""
         valid = ended * (self.rank[tasks] == self.level[self.family])
