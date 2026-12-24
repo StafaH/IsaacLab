@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Allocate tracking resets from failures in the separate whole-course training worlds."""
+"""Match training courses and goal-world movement to recorded demonstrations."""
 
 import json
 from pathlib import Path
@@ -11,6 +11,29 @@ from pathlib import Path
 import numpy as np
 import torch
 from course_transfer import tournament
+
+
+class MotionSupport:
+    """Distance to a single demonstrated pose and its simultaneous velocity, independent of clip phase."""
+
+    def __init__(self, tasks, joint_pos, joint_vel, horizon: float):
+        # The caller supplies only eligible tracking tasks. Up and down windows may overlap.
+        windows = [torch.arange(begin, end, device=joint_pos.device) for _, begin, _, end in tasks.tolist()]
+        if not windows:
+            raise ValueError("Motion matching requires a training clip")
+        frames = torch.cat(windows).unique()
+        self.horizon = horizon
+        reference = torch.cat((joint_pos[frames], horizon * joint_vel[frames]), dim=1)
+        self.reference = reference.T.contiguous()
+        self.bias = reference.square().sum(1)
+
+    def error(self, joint_pos, joint_vel, valid):
+        """Mean squared joint error in rad², including velocity differences over the chosen horizon."""
+        state = torch.cat((joint_pos, self.horizon * joint_vel), dim=1)
+        # Expand the squared distance to avoid materializing worlds x frames x joints.
+        nearest = torch.addmm(self.bias, state, self.reference, alpha=-2).amin(dim=1)
+        error = (state.square().sum(1) + nearest).clamp_min(0) / joint_pos.shape[1]
+        return torch.where(valid, error, 0.0)
 
 
 def steps_between_surfaces(layout: dict, waypoints: np.ndarray) -> np.ndarray:

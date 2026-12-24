@@ -96,6 +96,8 @@ def run(script: str, *args, log: Path | None = None, **settings):
     for key in (
         "FINISH_CLOCK",
         "VARY_LANDINGS",
+        "MOTION_COST",
+        "STYLE_WEIGHT",
         "WALK_REFERENCES",
         "FINE_PHYSICS",
         "CONTACT_REGIONS",

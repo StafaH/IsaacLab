@@ -29,7 +29,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 import warp as wp
-from course_matching import HeightMatching
+from course_matching import HeightMatching, MotionSupport
 from course_outcomes import (
     DropHistory,
     FinishClock,
@@ -323,6 +323,12 @@ parser.add_argument(
     default=0.0,
     help="Weight of the style reward of goal worlds, from a discriminator of the clips",
 )
+parser.add_argument(
+    "--motion_cost",
+    type=float,
+    default=0.0,
+    help="Cost per second per rad² from the closest training motion in goal worlds",
+)
 parser.add_argument("--style_lr", type=float, default=1.0e-4, help="Learning rate of the style discriminator")
 parser.add_argument(
     "--style_scene",
@@ -371,6 +377,8 @@ parser.add_argument(
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
+if not 0.0 <= args.motion_cost < math.inf or (args.motion_cost and args.frozen):
+    parser.error("Motion cost must be finite, nonnegative and used only during training")
 if args.contact_regions and not (args.frozen and args.first_episode):
     parser.error("Contact diagnostics require a frozen first-episode evaluation")
 if args.course_trace and not (args.frozen and args.first_episode):
@@ -1274,6 +1282,17 @@ class Style(torch.nn.Module):
         self.log = {"real": d_real.mean().item(), "fake": d_fake.mean().item()}
 
 
+motion = None
+if args.motion_cost:
+    motion = MotionSupport(
+        tasks[seen & ~goal_only],
+        arrays[mdp2.term_state(START, "clip_joint_pos")].torch[:, moved],
+        arrays[mdp2.term_state(START, "clip_joint_vel")].torch[:, moved],
+        horizon=3 * env.step_dt,
+    )
+    motion_totals = zeros(2)
+    print(f"MOTION {motion.reference.shape[1]} frames, horizon {motion.horizon} s, cost {args.motion_cost}")
+
 style = None
 if args.style > 0.0:
     # The transitions of the clips: every frame and the next of a clip that a task tracks, not courses' waypoints.
@@ -1575,6 +1594,12 @@ def rollout(obs):
         # A world whose simulation diverged ends: keep what it held out of the learners.
         obs = {name: torch.nan_to_num(value, posinf=0.0, neginf=0.0) for name, value in obs.items()}
         learned = torch.nan_to_num(reward, posinf=0.0, neginf=0.0)
+        if motion is not None:
+            # Only post-step states of ongoing goal episodes. A reset pose belongs to the next episode.
+            valid = (meta["kind"][:T] == 0) & ~(terminated | truncated)[:T]
+            error = motion.error(robot.data.joint_pos.torch[:T, moved], robot.data.joint_vel.torch[:T, moved], valid)
+            learned[:T] -= args.motion_cost * env.step_dt * error
+            motion_totals.add_(torch.stack((error.sum(), valid.sum())))
         if style is not None:
             # A goal world's transition since its last step, unless it reset in between, is rewarded by its style.
             with torch.no_grad():
@@ -1991,6 +2016,9 @@ for k in range(1, args.iterations + 1):
             "wild": wild.tolist(),
             "kl_target": learners[leader].kl.item(),
         }
+        if motion is not None:
+            row["motion_error"] = (motion_totals[0] / motion_totals[1].clamp_min(1)).item()
+            motion_totals.zero_()
         if style is not None:
             # The discriminator's mean output on the clips and on the goal worlds, and the goal worlds' style reward.
             row["style"] = {**style.log, "reward": (style_seen[0] / style_seen[1].clamp(min=1.0)).item()}

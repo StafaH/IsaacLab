@@ -85,6 +85,7 @@ def training_settings(path: Path, seed: int):
     config = run["args"]
     if config["seed"] != seed or config["frozen"] or not config["course_offsets"]:
         raise ValueError(f"Expected training seed {seed} with the terrain curriculum in {path}")
+    config.setdefault("motion_cost", 0.0)
     if config.pop("drop_probe", None) is not None or config.pop("drop_distance", None) is not None:
         raise ValueError(f"Unexpected drop probe during training in {path}")
     if config.pop("contact_regions", False):

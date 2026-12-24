@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 import run_parkour_study as study
 import torch
-from course_matching import HeightMatching, clip_step
+from course_matching import HeightMatching, MotionSupport, clip_step
 from course_outcomes import (
     DropHistory,
     FinishClock,
@@ -545,11 +545,12 @@ def test_reserved_pair_uses_frozen_weights_and_isolates_drop_commands(tmp_path, 
     monkeypatch.setenv("DROP_DISTANCE", "0.7")
     monkeypatch.setenv("FINE_PHYSICS", "1")
     monkeypatch.setenv("VARY_LANDINGS", "1")
+    monkeypatch.setenv("MOTION_COST", "8")
     calls = []
 
     def record(command, *, env, **kwargs):
         assert str(policy) in command
-        assert "FINE_PHYSICS" not in env and "VARY_LANDINGS" not in env
+        assert not {"FINE_PHYSICS", "VARY_LANDINGS", "MOTION_COST"}.intersection(env)
         calls.append((env["REPLICATION"], env.get("DROP_DISTANCE")))
 
     monkeypatch.setattr(study.subprocess, "run", record)
@@ -714,6 +715,17 @@ def test_practice_scores_match_autograd_with_imitation_and_changing_tasks():
         rows = (transfer.sources == task).nonzero()
         cosines = [direction(objective[t * 8 + j + 2]) @ reference for t, j in rows]
         torch.testing.assert_close(scores[task], torch.stack(cosines).mean(), atol=1e-6, rtol=1e-5)
+
+
+def test_motion_matching_excludes_outside_frames_and_pairs_pose_with_its_own_velocity():
+    # Frames 0 and 3 are exact matches outside the training window. Inside it the two
+    # frames match either the pose or the velocity, at squared costs of 1 and 4.
+    tasks = torch.tensor([[0, 1, 2, 3]])
+    pose = torch.tensor([[0.0], [0.0], [2.0], [0.0]])
+    velocity = torch.tensor([[0.0], [10.0], [0.0], [0.0]])
+    support = MotionSupport(tasks, pose, velocity, horizon=0.1)
+    actual = support.error(pose, velocity, torch.tensor([True, True, True, False]))
+    torch.testing.assert_close(actual, torch.tensor([1.0, 0.0, 0.0, 0.0]))
 
 
 def test_height_matching_counts_each_loss_once_and_forgets_the_previous_interval():
