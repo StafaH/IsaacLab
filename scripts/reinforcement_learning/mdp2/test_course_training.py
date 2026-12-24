@@ -567,6 +567,39 @@ def test_reserved_pair_uses_frozen_weights_and_isolates_drop_commands(tmp_path, 
         study.evaluate(tmp_path, "braking", "deficit", 222, True)
 
 
+@pytest.mark.parametrize(
+    ("followup", "control", "count", "splits"),
+    [
+        ("walking", "deficit_clips_balanced", 12, ("walk_test", "walk_mixed_test")),
+        ("identity", "deficit_tracking_shuffled", 9, ("identity", "identity_near")),
+    ],
+)
+def test_followup_reuses_controls_on_separate_frozen_routes(tmp_path, monkeypatch, followup, control, count, splits):
+    jobs = study.jobs(followup)
+    assert len(set(jobs)) == len(jobs) == count
+    assert [(m, s) for _, m, s in jobs[:3]] == [(control, seed) for seed in (222, 223, 224)]
+    assert set(jobs[3:]) <= set(study.JOBS)
+    group, method, seed = jobs[3]
+    checkpoint = tmp_path / group / "scratch" / f"{method}_s{seed}.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"original")
+    digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+    key = str(checkpoint.relative_to(tmp_path))
+    (tmp_path / f"frozen_{followup}.json").write_text(json.dumps({key: digest}))
+    calls = []
+
+    def record(command, *, env, **kwargs):
+        assert str(checkpoint) in command
+        split = env["REPLICATION"]
+        assert command[-1] == str(checkpoint.with_suffix(f".{split}.json"))
+        assert ("COURSE_TRACE" in env) == (split != "walk_test")
+        calls.append(split)
+
+    monkeypatch.setattr(study.subprocess, "run", record)
+    study.evaluate(tmp_path, group, method, seed, True, followup=followup)
+    assert tuple(calls) == splits
+
+
 def test_fine_diagnostic_cannot_replace_standard_course_evaluation(tmp_path):
     path = tmp_path / "fine.json"
     path.write_text(json.dumps(dict(args={}, physics_dt=1 / 240, step_dt=1 / 30)))

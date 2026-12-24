@@ -23,6 +23,11 @@ Run with uv run python run_parkour_study.py ROOT followed by one of these comman
 Run train and dev for every index before reserve. Run test for every index before score.
 All simulations use solid boxes. The target-distance intervention changes training only.
 For the supplementary distance sweep, pass --clearance_curve to both test and score.
+
+After the main comparison, use the same ROOT with --followup walking or --followup identity.
+Use the flag on each command in the sequence list, train, reserve, test, score. Train only
+indices 0, 1 and 2 from scratch. Test every listed index, including the original controls.
+Each follow-up freezes its own checkpoint inventory before creating the additional layouts.
 """
 
 import argparse
@@ -32,6 +37,7 @@ import os
 import subprocess
 from pathlib import Path
 
+from score_identity import METHODS as IDENTITY_METHODS
 from score_landings import CURVE_CM, STANDARD_CM
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -60,6 +66,28 @@ def seeds(group: str):
 
 
 JOBS = [(group, method, seed) for group, methods in STUDIES.items() for seed in seeds(group) for method in methods]
+FOLLOWUPS = {
+    "walking": (
+        "walklib",
+        ("deficit_clips", "deficit_clips_balanced", "uniform", "deficit_clips_shuffled"),
+        ("walk_test", "walk_mixed_test"),
+    ),
+    "identity": ("braking", IDENTITY_METHODS, ("identity", "identity_near")),
+}
+
+
+def jobs(followup: str | None):
+    """Put the three missing policies first while retaining the original study indices."""
+    if not followup:
+        return JOBS
+    group, methods, _ = FOLLOWUPS[followup]
+    trials = [(group, method, seed) for method in methods for seed in seeds(group)]
+    return sorted(trials, key=lambda trial: trial in JOBS)
+
+
+def inventory(root: Path, followup: str | None):
+    """Keep each reserved comparison tied to its own frozen checkpoints."""
+    return root / (f"frozen_{followup}.json" if followup else "frozen.json")
 
 
 def run(script: str, *args, log: Path | None = None, **settings):
@@ -104,8 +132,18 @@ def prepare(root: Path, reserved: bool):
         run("audit_courses.sh", root, "prepare", REPLICATION=split)
 
 
-def score(root: Path, reserved: bool, *, clearance_curve=False):
+def score(root: Path, reserved: bool, *, clearance_curve=False, followup=None):
     """Recheck allocation histories and paired course, timing and descent outcomes."""
+    if followup:
+        group, methods, _ = FOLLOWUPS[followup]
+        folder = root / group / "scratch"
+        if followup == "identity":
+            run("score_identity.py", folder)
+        else:
+            args = ["--methods", *methods, "--seeds", *seeds(group), "--walk_holdout"]
+            run("score_study.py", folder, *args)
+            run("score_study.py", folder, *args, "--breakdown")
+        return
     flags = ["--confirmation"] if reserved else []
     for group, methods in STUDIES.items():
         print(group, flush=True)
@@ -130,14 +168,29 @@ def score(root: Path, reserved: bool, *, clearance_curve=False):
     run("score_landings.py", fixed, varied, probes, "--seeds", *seeds("braking"), "--near", *flags)
 
 
-def reserve(root: Path):
+def reserve(root: Path, followup=None):
     """Only admit complete random-initialization runs and the last saved weights."""
     import torch
+    from score_study import training_settings
 
-    score(root, False)
+    if followup:
+        original = json.loads(inventory(root, None).read_text())
+        reference = None
+    else:
+        score(root, False)
     frozen = {}
-    for group, method, seed in JOBS:
+    for group, method, seed in jobs(followup):
         base = root / group / "scratch" / f"{method}_s{seed}"
+        if followup:
+            # Earlier controls predate both opt-in training interventions.
+            settings, tasks = training_settings(base.with_suffix(".json"), seed)
+            settings.setdefault("finish_clock", False)
+            settings.setdefault("vary_landings", False)
+            conditions = settings, tasks
+            if reference is None:
+                reference = conditions
+            elif conditions != reference:
+                raise ValueError(f"Unmatched follow-up training for {base}")
         config = json.loads(base.with_suffix(".json").read_text())["args"]
         expected = dict(
             num_envs=4096,
@@ -156,29 +209,39 @@ def reserve(root: Path):
         a, b = [torch.load(p, map_location="cpu", weights_only=True) for p in (path, Path(f"{base}_12000.pt"))]
         if a.keys() != b.keys() or any(not torch.equal(a[k], b[k]) for k in a):
             raise ValueError(f"Final checkpoint mismatch for {path}")
-        frozen[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
-    with (root / "frozen.json").open("x") as stream:
+        key = str(path.relative_to(root))
+        frozen[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if followup and (group, method, seed) in JOBS and frozen[key] != original[key]:
+            raise ValueError(f"Changed original control {path}")
+    with inventory(root, followup).open("x") as stream:
         json.dump(frozen, stream, indent=2)
-    prepare(root, True)
+    if followup:
+        for split in FOLLOWUPS[followup][2]:
+            run("audit_courses.sh", root, "prepare", REPLICATION=split)
+    else:
+        prepare(root, True)
 
 
-def evaluate(root: Path, group: str, method: str, seed: int, reserved: bool, *, clearance_curve=False):
+def evaluate(root: Path, group: str, method: str, seed: int, reserved: bool, *, clearance_curve=False, followup=None):
     """Record a nominal and a displaced trajectory per combined layout, plus all-start outcomes."""
     tag = f"{method}_s{seed}"
     base = root / group / "scratch" / tag
     checkpoint = base.with_suffix(".pt")
     if reserved:
-        frozen = json.loads((root / "frozen.json").read_text())
+        frozen = json.loads(inventory(root, followup).read_text())
         if hashlib.sha256(checkpoint.read_bytes()).hexdigest() != frozen[str(checkpoint.relative_to(root))]:
             raise ValueError(f"Changed checkpoint {checkpoint}")
-    paired = group in ("walklib", "braking") and method in LANDINGS
-    routes = [("3", "test")] if reserved else [("scratch", "dev")]
-    for family in ["mixed", "mixed_near"] if paired else ["mixed"]:
-        split = family + ("_test" if reserved else "")
-        routes.append((split, split))
+    paired = not followup and group in ("walklib", "braking") and method in LANDINGS
+    if followup:
+        routes = [(split, split) for split in FOLLOWUPS[followup][2]]
+    else:
+        routes = [("3", "test")] if reserved else [("scratch", "dev")]
+        for family in ["mixed", "mixed_near"] if paired else ["mixed"]:
+            split = family + ("_test" if reserved else "")
+            routes.append((split, split))
     for split, suffix in routes:
         path = root / group if split == "scratch" else root
-        trace = {"COURSE_TRACE": f"{base}.{suffix}.npz"} if split.startswith("mixed") else {}
+        trace = {"COURSE_TRACE": f"{base}.{suffix}.npz"} if "mixed" in split or split.startswith("identity") else {}
         run(
             "audit_courses.sh",
             path,
@@ -212,24 +275,30 @@ def main():
     parser.add_argument("command", choices=("list", "prepare", "train", "dev", "reserve", "test", "score"))
     parser.add_argument("index", type=int, nargs="?")
     parser.add_argument("--clearance_curve", action="store_true")
+    parser.add_argument("--followup", choices=FOLLOWUPS)
     args = parser.parse_args()
+    if args.followup and (args.command in ("prepare", "dev") or args.clearance_curve):
+        parser.error("Follow-ups reuse the original training layouts and have separate reserved evaluations")
     if args.clearance_curve and args.command not in ("test", "score"):
         parser.error("The supplementary distance sweep uses reserved layouts only")
     root = args.root.resolve()
+    trials = jobs(args.followup)
     if args.command == "list":
-        for i, job in enumerate(JOBS):
+        for i, job in enumerate(trials):
             print(i, *job)
     elif args.command == "prepare":
         prepare(root, False)
     elif args.command == "reserve":
-        reserve(root)
+        reserve(root, args.followup)
     elif args.command == "score":
-        score(root, True, clearance_curve=args.clearance_curve)
+        score(root, True, clearance_curve=args.clearance_curve, followup=args.followup)
     else:
-        if args.index not in range(len(JOBS)):
-            parser.error(f"Specify an index between 0 and {len(JOBS) - 1}")
-        group, method, seed = JOBS[args.index]
+        if args.index not in range(len(trials)):
+            parser.error(f"Specify an index between 0 and {len(trials) - 1}")
+        group, method, seed = trials[args.index]
         if args.command == "train":
+            if args.followup and trials[args.index] in JOBS:
+                parser.error("Reuse the original frozen control for this index")
             path = root / group
             run(
                 "unified_parkour.sh",
@@ -242,7 +311,15 @@ def main():
                 FINISH_CLOCK=str(int(group == "finish")),
             )
         else:
-            evaluate(root, group, method, seed, args.command == "test", clearance_curve=args.clearance_curve)
+            evaluate(
+                root,
+                group,
+                method,
+                seed,
+                args.command == "test",
+                clearance_curve=args.clearance_curve,
+                followup=args.followup,
+            )
 
 
 if __name__ == "__main__":
