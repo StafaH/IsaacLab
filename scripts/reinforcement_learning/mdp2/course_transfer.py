@@ -62,6 +62,18 @@ def tournament(scores: torch.Tensor, eligible: torch.Tensor) -> torch.Tensor:
     return (eligible * wins) / eligible.sum(1, keepdim=True).square()
 
 
+def preserve_walk_share(weights: torch.Tensor, eligible: torch.Tensor, walking: torch.Tensor) -> torch.Tensor:
+    """Apply failure priorities within walks and within other clips at uniform group mass.
+
+    Every eligible clip has a positive weight from the exploration floor. Both groups
+    must have members. Their reset shares are proportional to their eligible clip counts.
+    """
+    groups = torch.stack((eligible & walking, eligible & ~walking))
+    priority = groups * weights
+    mass = groups.sum(dim=1, keepdim=True) / eligible.sum()
+    return (mass * priority / priority.sum(dim=1, keepdim=True)).sum(dim=0)
+
+
 def shuffle_allocation(weights: torch.Tensor, eligible: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
     """Break score-to-task correspondence while preserving each role's distribution of probabilities.
 

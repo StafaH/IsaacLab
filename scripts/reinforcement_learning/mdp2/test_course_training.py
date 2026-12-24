@@ -32,6 +32,7 @@ from course_outcomes import (
 from course_transfer import (
     CourseLadder,
     CourseTransfer,
+    preserve_walk_share,
     shuffle_allocation,
     tournament,
     vary_landings,
@@ -72,6 +73,18 @@ def test_finish_movement_excludes_approach_and_keeps_opposite_foot_speeds():
     assert result == pytest.approx(dict(pelvis_m_s=0.5, foot_m_s=1.0, joint_rad_s=1.5))
     with pytest.raises(ValueError, match="at least 30"):
         finish_movement(pose[2:], feet[2:], 1 / 30)
+
+
+def test_walk_share_preserves_failure_odds_and_excludes_unavailable_references():
+    weights = torch.tensor([1.0, 3.0, 2.0, 8.0, 1.0, 9.0, 2.0, 6.0])
+    eligible = torch.tensor([True] * 6 + [False] * 2)
+    walk = torch.tensor([True, True, False, False, False, False, True, False])
+    p = preserve_walk_share(weights, eligible, walk)
+    torch.testing.assert_close(p, torch.tensor([1 / 12, 3 / 12, 2 / 30, 8 / 30, 1 / 30, 9 / 30, 0, 0]))
+    config = dict(allocation="deficit", allocation_role="clips", shuffle_allocation=False, share=0.25)
+    check_method("deficit_clips_balanced", dict(config, preserve_walk_share=True))
+    with pytest.raises(ValueError, match="preserve_walk_share"):
+        check_method("deficit_clips_balanced", config)
 
 
 def test_clip_only_shuffling_preserves_uniform_practice_and_excludes_reserved_tasks():
@@ -177,6 +190,12 @@ def test_clip_weights_use_only_prior_completed_goal_episodes_on_training_referen
     run["history"][2]["task_shares"][1] = [0.5, 0.5, 0, 0]
     with pytest.raises(ValueError, match="prior goal trials at update 3"):
         verify_clip_failures(run, held)
+    run["args"]["preserve_walk_share"] = True
+    run["tasks"][1] = "b walk"
+    with pytest.raises(ValueError, match="prior goal trials at update 2"):
+        verify_clip_failures(run, held)
+    run["history"][1]["task_shares"][1] = [0.5, 0.5, 0, 0]
+    verify_clip_failures(run, held)
 
 
 def test_rotated_drop_targets_preserve_other_poses_and_facing():

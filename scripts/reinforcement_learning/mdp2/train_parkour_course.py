@@ -44,6 +44,7 @@ from course_outcomes import (
 from course_transfer import (
     CourseLadder,
     CourseTransfer,
+    preserve_walk_share,
     shuffle_allocation,
     tournament,
     vary_landings,
@@ -119,6 +120,11 @@ parser.add_argument(
     "--fixed_walk",
     action="store_true",
     help="After the common first interval keep height matching at its flat-step tracking probabilities",
+)
+parser.add_argument(
+    "--preserve_walk_share",
+    action="store_true",
+    help="With uniform goal practice, retain the uniform reset share for walks while adapting clips within each group",
 )
 parser.add_argument(
     "--allocation_role",
@@ -386,6 +392,10 @@ if args.allocation == "height" and (not args.course_offsets or args.allocation_r
     parser.error("Height matching requires a course ladder, both allocation roles and tracking worlds")
 if args.fixed_walk and (args.allocation != "height" or args.shuffle_allocation):
     parser.error("Fixed walking probabilities require height matching without shuffling")
+if args.preserve_walk_share and (
+    args.allocation != "deficit" or args.allocation_role != "clips" or args.shuffle_allocation or not args.share
+):
+    parser.error("Preserving the walk share requires unshuffled clip failure allocation with uniform practice")
 if args.finish_clock and not (
     args.course_offsets and args.deadline == "segment" and args.hold > 0 and args.progress and not args.frozen
 ):
@@ -694,6 +704,8 @@ goal_only |= stride > 0
 late = torch.tensor([any(f"climb_{int(c):02d} " in name for c in args.late_clips.split(",") if c) for name in names],
                     device=DEVICE)  # fmt: skip
 kind_seen = torch.stack([seen & ~late, seen & ~goal_only & ~late])
+if args.preserve_walk_share and not ((walking & kind_seen[1]).any() and (~walking & kind_seen[1]).any()):
+    parser.error("Preserving the walk share requires both walking and non-walking training clips")
 task_shares = kind_seen.float() / kind_seen.sum(1, keepdim=True)
 # The share of the worlds of a task that start on each stretch of the way to its goal, between two rungs.
 stretch_shares = torch.full((TASKS, RUNGS - 1), 1.0 / (RUNGS - 1), device=DEVICE)
@@ -1883,6 +1895,8 @@ def schedule(k):
             task_shares[1:].copy_(shuffle_allocation(task_shares[1:], kind_seen[1:], shuffle_rng))
     elif args.shuffle_allocation:
         task_shares.copy_(shuffle_allocation(task_shares, kind_seen, shuffle_rng))
+    elif args.preserve_walk_share:
+        task_shares[1].copy_(preserve_walk_share(task_shares[1], kind_seen[1], walking))
     if args.allocation_role != "both":
         fixed = 0 if args.allocation_role == "clips" else 1
         task_shares[fixed].copy_(kind_seen[fixed].float() / kind_seen[fixed].sum())

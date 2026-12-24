@@ -32,6 +32,15 @@ if [[ ${REPLICATION:-0} == 3 ]]; then
     version=unified_test seed=207 worlds=3136 split=--unified
     sets=lines:8000-8023,towers:8100-8123
     courses=$(seq -s, 8000 8023),$(seq -s, 8100 8123)
+elif [[ ${REPLICATION:-0} == walk_test ]]; then
+    # Independent layouts for the walking allocation intervention.
+    version=walk_test seed=213 worlds=3136 split=--walk_test
+    sets=lines:9200-9223,towers:9300-9323
+    courses=$(seq -s, 9200 9223),$(seq -s, 9300 9323)
+elif [[ ${REPLICATION:-0} == walk_mixed_test ]]; then
+    version=walk_mixed_test seed=214 worlds=1600 split=--walk_mixed_test iterations=480
+    sets=mixed:9400-9423
+    courses=$(seq -s, 9400 9423)
 elif [[ ${REPLICATION:-0} == mixed || ${REPLICATION:-0} == mixed_near ]]; then
     # Six line legs plus four climbs and up to three turns need 4,680 control steps at 30 Hz.
     version=unified_mixed seed=208 worlds=1600 split=--mixed iterations=480

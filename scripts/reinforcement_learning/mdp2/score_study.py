@@ -10,6 +10,15 @@ Use --confirmation for .test.json and .mixed_test.json reports from the reserved
 Use --finish_folder to pair a second set of runs trained through the course deadline.
 Use --breakdown to partition combined outcomes by the first failed stage, including late losses.
 Differences are relative to the first method. Repeated starts stay together within each layout.
+
+For the separate walking allocation intervention, use the walklib training root from run_parkour_study.py.
+With SOLID_BOXES=1, HEIGHT_STUDY=1 and WALK_REFERENCES=1, run unified_parkour.sh ROOT deficit_clips_balanced SEED
+for seeds 222, 223 and 224. Freeze all final weights before preparing the two new splits. Run audit_courses.sh
+with REPLICATION=walk_test and walk_mixed_test on all four methods, saving METHOD_sSEED.REPLICATION.json
+beside each checkpoint. Compare the new courses with
+
+    score_study.py ROOT/scratch --walk_holdout --seeds 222 223 224 \
+        --methods deficit_clips deficit_clips_balanced uniform deficit_clips_shuffled
 """
 
 import argparse
@@ -35,6 +44,7 @@ def check_method(method: str, config: dict):
     if rule not in ("uniform", "progress", "deficit", "transfer", "height") or variant not in (
         "",
         "clips",
+        "clips_balanced",
         "clips_shuffled",
         "practice",
         "shuffled",
@@ -46,19 +56,23 @@ def check_method(method: str, config: dict):
         raise ValueError(f"Unknown condition {method}")
     if variant == "static" and rule != "height":
         raise ValueError(f"Unknown static condition {method}")
+    if variant == "clips_balanced" and rule != "deficit":
+        raise ValueError(f"Unknown walking allocation condition {method}")
     if rule == "height" and variant not in ("", "shuffled", "static"):
         raise ValueError(f"Unknown height matching condition {method}")
     expected = {
         "allocation": rule,
-        "allocation_role": {"clips_shuffled": "clips", "clips": "clips", "practice": "practice"}.get(variant, "both"),
+        "allocation_role": "clips" if variant.startswith("clips") else "practice" if variant == "practice" else "both",
+        "preserve_walk_share": variant == "clips_balanced",
         "shuffle_allocation": variant in ("shuffled", "clips_shuffled"),
         "fixed_walk": variant == "static",
         "share": 0.0 if variant == "goal" else 0.25,
         "quiet_finish": variant == "stop",
         "vary_walk_distance": variant == "walk",
     }
+    optional = {"quiet_finish", "vary_walk_distance", "fixed_walk", "preserve_walk_share"}
     for key, value in expected.items():
-        if config.get(key, False if key in ("quiet_finish", "vary_walk_distance", "fixed_walk") else None) != value:
+        if config.get(key, False if key in optional else None) != value:
             raise ValueError(f"Incorrect {key} for {method}")
     return set(expected)
 
@@ -130,6 +144,9 @@ def verify_clip_failures(run: dict, held: np.ndarray):
     # Use the four reference starts. The fifth, displaced start informs goal practice.
     success = np.zeros((clips.sum(), 4))
     expected = np.full(clips.sum(), 1 / clips.sum())
+    walking = np.array([name.endswith(" walk") for name in run["tasks"]])[clips]
+    if config.get("preserve_walk_share") and (not walking.any() or walking.all()):
+        raise ValueError("Expected walking and non-walking clips")
     for row in run["history"]:
         weights = np.asarray(row["task_shares"])[1]
         observed = weights[clips]
@@ -143,6 +160,9 @@ def verify_clip_failures(run: dict, held: np.ndarray):
         failed = 1 - success.mean(axis=1)
         priority = failed + 0.05 * max(failed.max(), 0.001)
         expected = priority / priority.sum()
+        if config.get("preserve_walk_share"):
+            for group in (walking, ~walking):
+                expected[group] *= group.mean() / expected[group].sum()
 
 
 def verify_matching(run: dict, held: np.ndarray):
@@ -234,13 +254,29 @@ def read_family(path: Path, checkpoint: str, trained: set[str], numbers: range, 
         raise ValueError(f"Unexpected drop probe during evaluation in {path}")
     if config.pop("contact_regions", False):
         raise ValueError(f"Use standard evaluations for the main comparison in {path}")
-    interventions = ("quiet_finish", "vary_walk_distance", "fixed_walk", "finish_clock", "vary_landings")
+    interventions = (
+        "quiet_finish",
+        "vary_walk_distance",
+        "fixed_walk",
+        "finish_clock",
+        "vary_landings",
+        "preserve_walk_share",
+    )
     if any(config.pop(key, False) for key in interventions):
         raise ValueError(f"Unexpected training condition during evaluation in {path}")
     return np.asarray(rows), {k: v for k, v in config.items() if k not in ("load", "out", "course_trace")}
 
 
-def collect(folder: Path, methods: list[str], seeds: list[int], confirmation: bool, *, finish_clock=None, near=False):
+def collect(
+    folder: Path,
+    methods: list[str],
+    seeds: list[int],
+    confirmation: bool,
+    *,
+    finish_clock=None,
+    near=False,
+    walk_holdout=False,
+):
     """Keep training conditions, evaluation settings and task splits matched within a study."""
     if len(set(seeds)) != len(seeds) or len(seeds) < 2 or len(set(methods)) != len(methods) or len(methods) < 2:
         raise ValueError("Provide at least two distinct seeds and two distinct methods without repetitions")
@@ -255,12 +291,25 @@ def collect(folder: Path, methods: list[str], seeds: list[int], confirmation: bo
             8800 if confirmation else 8300,
             24,
         )
+    if walk_holdout:
+        if confirmation or near or finish_clock is not None:
+            raise ValueError("Use the independent walking allocation layouts alone")
+        families = {
+            "combined": ("walk_mixed_test", 9400, 24),
+            "horizontal": ("walk_test", 9200, 24),
+            "tower": ("walk_test", 9300, 24),
+        }
     conditions = {}
     rates = {key: [] for key in families}
     for method in methods:
         for seed in seeds:
             name = f"{method}_s{seed}"
             settings, trained = training_settings(folder / f"{name}.json", seed)
+            if walk_holdout:
+                if settings.pop("finish_clock", False) or settings.pop("vary_landings", False):
+                    raise ValueError("Expected fixed targets and segment timing for the walking allocation comparison")
+                if not settings["solid_boxes"] or settings["deadline"] != "segment" or settings["eval_envs"] != 1360:
+                    raise ValueError(f"Unexpected training conditions for {name}")
             if finish_clock is not None and settings.pop("finish_clock", False) != finish_clock:
                 raise ValueError(f"Unexpected finish clock for {name} in {folder}")
             if conditions.setdefault("training", (settings, trained)) != (settings, trained):
@@ -273,6 +322,10 @@ def collect(folder: Path, methods: list[str], seeds: list[int], confirmation: bo
                     range(first, first + count),
                     with_holds=finish_clock is not None,
                 )
+                if walk_holdout:
+                    expected = (214, 1600) if family == "combined" else (213, 3136)
+                    if (audit["seed"], audit["eval_envs"]) != expected:
+                        raise ValueError(f"Wrong evaluation conditions for {name} on {family}")
                 if settings.get("solid_boxes", False) != audit.get("solid_boxes", False):
                     raise ValueError(f"Training and evaluation terrain colliders differ for {name}")
                 if conditions.setdefault(family, audit) != audit:
@@ -311,12 +364,16 @@ def combined_outcomes(ends: np.ndarray, hits: np.ndarray, lost: np.ndarray, star
     return np.column_stack((up, down, losses[:, 6] - lost, lost, hits)) / starts
 
 
-def breakdown(folder: Path, methods: list[str], seeds: list[int], confirmation: bool, *, near=False):
+def breakdown(
+    folder: Path, methods: list[str], seeds: list[int], confirmation: bool, *, near=False, walk_holdout=False
+):
     """Compare failure stages using common layout and seed indices for all outcomes."""
-    _, rates = collect(folder, methods, seeds, confirmation, near=near)
+    _, rates = collect(folder, methods, seeds, confirmation, near=near, walk_holdout=walk_holdout)
     combined = rates["combined_near" if near else "combined"]
     first = (8700 if confirmation else 8200) + (100 if near else 0)
     suffix = ("mixed_near" if near else "mixed") + ("_test" if confirmation else "")
+    if walk_holdout:
+        first, suffix = 9400, "walk_mixed_test"
     rows = []
     for i, method in enumerate(methods):
         for j, seed in enumerate(seeds):
@@ -335,9 +392,9 @@ def breakdown(folder: Path, methods: list[str], seeds: list[int], confirmation: 
     return np.stack(rows).reshape(len(methods), len(seeds), 24, 5)
 
 
-def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bool):
+def compare(folder: Path, methods: list[str], seeds: list[int], confirmation: bool, *, walk_holdout=False):
     """Report per-seed rates and paired differences with descriptive intervals."""
-    _, rates = collect(folder, methods, seeds, confirmation)
+    _, rates = collect(folder, methods, seeds, confirmation, walk_holdout=walk_holdout)
     print(f"Seeds {seeds}. Paired changes vs {methods[0]} in percentage points. Intervals resample seeds and layouts.")
     for family, values in rates.items():
         print(f"{family} ({values.shape[2]} layouts)")
@@ -385,16 +442,21 @@ if __name__ == "__main__":
     parser.add_argument("--methods", nargs="+", required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--confirmation", action="store_true")
+    parser.add_argument("--walk_holdout", action="store_true", help="Use the walking allocation follow-up only")
     parser.add_argument("--finish_folder", type=Path)
     parser.add_argument("--breakdown", action="store_true")
     parser.add_argument("--near", action="store_true", help="Use the 52 cm targets in the combined breakdown")
     args = parser.parse_args()
+    if args.walk_holdout and (args.confirmation or args.near or args.finish_folder):
+        parser.error("Use --walk_holdout alone or with --breakdown")
     if args.near and not args.breakdown:
         parser.error("Use --near with --breakdown")
     if args.breakdown:
         if args.finish_folder:
             parser.error("Give one training folder at a time for the combined breakdown")
-        values = breakdown(args.folder, args.methods, args.seeds, args.confirmation, near=args.near)
+        values = breakdown(
+            args.folder, args.methods, args.seeds, args.confirmation, near=args.near, walk_holdout=args.walk_holdout
+        )
         print(f"Seeds {args.seeds}. All starts. Percentage point changes vs {args.methods[0]}.")
         print("The four losses and completion sum to 100%. Positive loss changes indicate more failures.")
         for i, label in enumerate(("Box ascent", "Box descent", "Tower before hold", "After hold", "Completion")):
@@ -406,6 +468,6 @@ if __name__ == "__main__":
                 change = f"{delta.mean():+.1f} [{low:+.1f}, {high:+.1f}]"
                 print(f"  {name} {scores.mean():.1%} by seed {by_seed}, change {change}")
     elif args.finish_folder is None:
-        compare(args.folder, args.methods, args.seeds, args.confirmation)
+        compare(args.folder, args.methods, args.seeds, args.confirmation, walk_holdout=args.walk_holdout)
     else:
         compare_clocks(args.folder, args.finish_folder, args.methods, args.seeds, args.confirmation)
