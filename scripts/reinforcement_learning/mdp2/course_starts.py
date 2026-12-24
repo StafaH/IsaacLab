@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import warp as wp
-from course_support import CONTACT_LINKS, MIN_RISE, PAD_RADIUS
+from course_support import APPROACH_FRAMES, CONTACT_LINKS, MIN_RISE, PAD_RADIUS, approach_state
 from isaaclab_experimental import mdp2
 from parkour_clips import link_poses
 
@@ -86,7 +86,7 @@ def approach(box, slab, pads):
     return first, (*origin, top, np.arctan2(inward[1], inward[0]), top - slab)
 
 
-def library(folder, robot_path, names, tasks, seen):
+def library(folder, robot_path, names, tasks, seen, *, match=False):
     """Find ascending windows from training references only. Never infer loads from a recording."""
     from pxr import Usd, UsdGeom
 
@@ -98,12 +98,14 @@ def library(folder, robot_path, names, tasks, seen):
         frame, _ = UsdGeom.XformCache().ComputeRelativeTransform(shape, wrist)
         mounts.append(np.asarray(frame.ExtractTranslation()))
     candidates = []
+    paths = []
     for i, name in enumerate(names):
         if not seen[i] or not name.endswith(" up"):
             continue
         clip, level, _ = name.split()
         stem = Path(folder) / f"{clip}_{level}"
-        boxes = json.loads(Path(f"{stem}.json").read_text())["boxes"]
+        layout = json.loads(Path(f"{stem}.json").read_text())
+        boxes = layout["boxes"]
         obstacles = [b for b in boxes if min(b["size"][:2]) < 3]
         if len(obstacles) != 1:
             continue
@@ -115,10 +117,24 @@ def library(folder, robot_path, names, tasks, seen):
         candidate = approach(obstacles[0], floor, pads)
         if candidate:
             first, edge = candidate
-            candidates.append((i, start + max(0, first - 18), start + first - 1, *edge))
+            candidates.append((i, start + max(0, first - APPROACH_FRAMES), start + first - 1, *edge))
+            if match:
+                if layout["fps"] != 30 or first < APPROACH_FRAMES or first + APPROACH_FRAMES > len(rows):
+                    raise ValueError(f"Expected a complete 30 Hz approach and push in {name}")
+                window = slice(first - APPROACH_FRAMES, first + APPROACH_FRAMES)
+                x, y, z, yaw, rise = edge
+                surface = torch.tensor([x, y, z, np.cos(yaw), np.sin(yaw), rise]).expand(2 * APPROACH_FRAMES, -1)
+                velocity = np.gradient(rows[:, :3], 1 / layout["fps"], axis=0)
+                state = approach_state(
+                    surface,
+                    torch.from_numpy(pads[window]),
+                    torch.from_numpy(rows[window, :3]),
+                    torch.from_numpy(velocity[window]),
+                )
+                paths.append(state.float())
     if not candidates:
         raise ValueError("No two-hand training approaches for short practice")
-    return candidates
+    return candidates, torch.stack(paths) if paths else None
 
 
 def align(source, target):

@@ -21,6 +21,7 @@ PAD_RADIUS = 0.04
 LOAD = 50.0  # N, the same threshold as hand tracking
 SAMPLES = 3
 CONTACT_LINKS = ("left_wrist_yaw_link", "right_wrist_yaw_link", "left_ankle_roll_link", "right_ankle_roll_link")
+APPROACH_FRAMES = 18  # 0.6 s on each side of the first demonstrated reach, sampled at 30 Hz.
 
 
 @wp.func
@@ -99,6 +100,52 @@ def placements(points, edge, force):
     return reach, pad, foot.any(1)
 
 
+def approach_state(edge, centers, pelvis, velocity):
+    """Express both pads, the pelvis and a short displacement in the frame of the leading edge."""
+    positions = torch.cat((centers, pelvis[:, None]), dim=1) - edge[:, None, :3]
+    # Express speed in meters over the same 1/3 s horizon as the survival delay.
+    vectors = torch.cat((positions, velocity[:, None] / 3), dim=1)
+    c, s = edge[:, 3:5].unbind(1)
+    x, y, z = vectors.unbind(2)
+    return torch.cat((c[:, None] * x + s[:, None] * y, c[:, None] * y - s[:, None] * x, z), dim=1)
+
+
+class ApproachMatch:
+    """Online monotone alignment of a climb to a single recorded approach and push.
+
+    Each new pose can advance a path by one frame, wait, or start a new path anywhere.
+    The maximum over paths pays only improvements. One swipe cannot cover an entire
+    approach and waiting at a ledge cannot generate unbounded returns. Recorded pads
+    provide geometry only. The push portion needs actual upward load in simulation.
+    """
+
+    def __init__(self, paths, count):
+        clips, steps, features = paths.shape
+        if steps != 2 * APPROACH_FRAMES or features != 12 or not clips:
+            raise ValueError("Expected a pair of complete reach and push windows per clip")
+        reference = paths.flatten(0, 1)
+        self.reference = reference.T.contiguous()
+        self.bias = reference.square().sum(1)
+        self.scores = paths.new_zeros(count, clips, steps)
+        self.best = paths.new_zeros(count)
+
+    def step(self, state, fresh, reaching, pushing):
+        """Return the new fraction covered, with half of the push credit available per loaded pad."""
+        self.scores.masked_fill_(fresh[:, None, None], 0)
+        self.best.masked_fill_(fresh, 0)
+        distance = torch.addmm(self.bias, state, self.reference, alpha=-2) + state.square().sum(1, keepdim=True)
+        match = torch.exp(-distance.clamp_min(0) / 0.30**2).nan_to_num().view_as(self.scores)
+        match[:, :, :APPROACH_FRAMES] *= reaching[:, None, None]
+        match[:, :, APPROACH_FRAMES:] *= pushing.float().mean(1)[:, None, None]
+        # Read the preceding frame from the previous timestep, never the new score.
+        match[:, :, 1:] += self.scores[:, :, :-1]
+        self.scores.copy_(torch.maximum(self.scores, match))
+        best = self.scores.amax((1, 2)) / self.scores.shape[2]
+        gain = best - self.best
+        self.best.copy_(best)
+        return gain
+
+
 class ClimbSupport:
     """Split the existing two-foot clearance budget among reaching, loading and stepping.
 
@@ -106,9 +153,10 @@ class ClimbSupport:
     hand separately. Alternating impacts cannot complete one continuous contact.
     """
 
-    def __init__(self, table, count, delay, missed=None):
+    def __init__(self, table, count, delay, missed=None, match=None):
         self.table = table
         self.missed = missed
+        self.match = match
         self.mounts = table.new_tensor([[0.0415, 0.003, 0.0], [0.0415, -0.003, 0.0]])
         self.foot = torch.zeros(count, device=table.device, dtype=torch.bool)
         self.active = torch.zeros_like(self.foot)
@@ -118,7 +166,7 @@ class ClimbSupport:
         self.totals = table.new_zeros(6)
         self.assisted = torch.zeros_like(self.totals)
 
-    def step(self, frame, origin, links, force, reset, advanced, assisted=None):
+    def step(self, frame, origin, links, force, reset, advanced, assisted=None, pelvis=None, velocity=None):
         """Return the clearance multiplier and a one-time bonus per hand before either foot lands."""
         edge = self.table[frame]
         active = (edge[:, 5] >= MIN_RISE) & ~reset
@@ -142,6 +190,10 @@ class ClimbSupport:
         gain = (best - self.best).sum(1) / 3
         old, new = self.best[:, 2:], best[:, 2:]
         loaded = (new == 1).any(1)
+        if self.match is not None:
+            state = approach_state(edge, points[:, :2], pelvis - origin, velocity)
+            pushing = pad & (active & (open_hand | loaded))[:, None]
+            gain = (4 / 3) * self.match.step(state, fresh, open_hand & ~loaded, pushing)
         if self.missed is not None:
             self.missed.copy_(~reset & (skipped | (self.foot & ~loaded)))
         events = torch.stack(

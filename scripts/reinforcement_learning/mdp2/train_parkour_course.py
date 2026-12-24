@@ -45,7 +45,7 @@ from course_outcomes import (
     set_drop_targets,
     stillness,
 )
-from course_support import CONTACT_LINKS, ClimbSupport, course_ledges, support_termination
+from course_support import CONTACT_LINKS, ApproachMatch, ClimbSupport, course_ledges, support_termination
 from course_transfer import (
     CourseLadder,
     CourseTransfer,
@@ -275,6 +275,9 @@ parser.add_argument(
 )
 parser.add_argument(
     "--require_support", action="store_true", help="Terminate a training climb if a foot lands before wrist support"
+)
+parser.add_argument(
+    "--match_approach", action="store_true", help="Match the reach and loaded push to an edge-relative motion sequence"
 )
 parser.add_argument(
     "--ee_lost", type=float, default=0.0, help="Hand or foot height error that ends a tracking episode [m] (0: none)"
@@ -588,6 +591,8 @@ if args.video:
 if args.probe_dynamics:
     reset = cfg.task.events["start_episode"]
     cfg.task.events["start_episode"] = replace(reset, params={**reset.params, "noise": 0.0})
+if args.match_approach and not (args.support_starts and args.require_support):
+    parser.error("--match_approach needs aligned practice and required support")
 if args.support_starts:
     if not args.support_climbs or not args.practice_rule or args.frozen:
         parser.error("--support_starts requires paired hand-support training")
@@ -1069,7 +1074,9 @@ approaches = None
 if args.support_climbs:
     ledge_table = course_ledges(MOTIONS_DIR, names, tasks, stride, root_pose)
 if args.support_starts:
-    examples = course_starts.library(MOTIONS_DIR, ROBOT_USD, names, tasks.tolist(), seen.tolist())
+    examples, paths = course_starts.library(
+        MOTIONS_DIR, ROBOT_USD, names, tasks.tolist(), seen.tolist(), match=args.match_approach
+    )
     placement = arrays[mdp2.term_state("events.approach", "placement")].torch
     approaches = course_starts.PracticeStarts(placement, examples, ledge_table, T, full_count, args.seed)
 
@@ -1731,7 +1738,8 @@ if args.support_climbs:
     missed = (
         arrays[mdp2.term_state("terminations.missed_support", "missed")].torch[:T] if args.require_support else None
     )
-    support = ClimbSupport(ledge_table, T, args.recovery_steps, missed)
+    match = ApproachMatch(paths.to(DEVICE), T) if args.match_approach else None
+    support = ClimbSupport(ledge_table, T, args.recovery_steps, missed, match)
 if args.recovery_steps:
     if args.recovery_steps < 0 or not args.progress:
         parser.error("--recovery_steps requires a positive delay and --progress")
@@ -2010,6 +2018,8 @@ def rollout(obs):
                         reset,
                         waypoint > 0,
                         approaches.running if approaches is not None else None,
+                        robot.data.root_link_pose_w.torch[:T, :3] if args.match_approach else None,
+                        robot.data.root_link_vel_w.torch[:T, :3] if args.match_approach else None,
                     )
                     score = score * multiplier[:, None]
                     learned[:T] += args.foot_clearance * placement

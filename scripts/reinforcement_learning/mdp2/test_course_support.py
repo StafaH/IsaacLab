@@ -9,7 +9,7 @@
 import numpy as np
 import pytest
 import torch
-from course_support import ClimbSupport, ledges, placements
+from course_support import APPROACH_FRAMES, ApproachMatch, ClimbSupport, approach_state, ledges, placements
 from score_hand_support import measure_leg, ordered_support
 
 
@@ -153,6 +153,48 @@ def test_practice_starts_exclude_full_courses_tracking_evaluation_and_incompatib
     starts.start(torch.arange(256) == selected[0])
     assert starts.running.sum() == 1
     assert starts.log()["resets"] == [0, 1]
+
+
+def test_approach_alignment_is_invariant_to_course_heading_and_translation():
+    edges = torch.tensor([[0, 0, 0, 1, 0, 0.5], [1, 2, 3, 0, 1, 0.5]])
+    pads = torch.tensor([[[0.1, 0.2, 0.04], [0.1, -0.2, 0.04]], [[0.8, 2.1, 3.04], [1.2, 2.1, 3.04]]])
+    hips = torch.tensor([[-0.3, 0.0, 0.2], [1.0, 1.7, 3.2]])
+    velocity = torch.tensor([[0.3, 0.0, 0.1], [0.0, 0.3, 0.1]])
+    state = approach_state(edges, pads, hips, velocity)
+    torch.testing.assert_close(state[0], state[1])
+    torch.testing.assert_close(state[0, 3], torch.tensor(0.1))
+
+
+def test_approach_match_requires_time_and_load_and_cannot_pay_twice():
+    path = torch.zeros(1, 2 * APPROACH_FRAMES, 12)
+    match = ApproachMatch(path, 3)
+    fresh = torch.zeros(3, dtype=torch.bool)
+    pose = torch.zeros(3, 12)
+    pressing = torch.tensor([[False, False], [False, True], [True, True]])
+    first = match.step(pose, fresh, ~fresh, torch.zeros_like(pressing))
+    torch.testing.assert_close(first, torch.full_like(first, 1 / (2 * APPROACH_FRAMES)))
+    for _ in range(APPROACH_FRAMES + 2):
+        match.step(pose, fresh, ~fresh, torch.zeros_like(pressing))
+    torch.testing.assert_close(match.best, torch.full_like(first, 0.5))
+    for _ in range(APPROACH_FRAMES):
+        match.step(pose, fresh, fresh, pressing)
+    expected = torch.tensor([0.5, 0.75, 1.0])
+    torch.testing.assert_close(match.best, expected)
+    torch.testing.assert_close(match.step(pose, fresh, fresh, pressing), torch.zeros_like(first))
+    match.step(pose, torch.tensor([False, True, False]), fresh, torch.zeros_like(pressing))
+    torch.testing.assert_close(match.best, torch.tensor([0.5, 0.0, 1.0]))
+
+
+def test_approach_match_preserves_order_and_cannot_splice_incompatible_recordings():
+    paths = torch.zeros(2, 2 * APPROACH_FRAMES, 12)
+    paths[0, :, 0] = torch.arange(2 * APPROACH_FRAMES) * 3
+    paths[1, :, 0] = paths[0, :, 0] + 200
+    match = ApproachMatch(paths, 3)
+    fresh = torch.zeros(3, dtype=torch.bool)
+    for i in range(APPROACH_FRAMES):
+        state = torch.stack((paths[0, i], paths[0, APPROACH_FRAMES - 1 - i], paths[i % 2, i]))
+        match.step(state, fresh, ~fresh, torch.zeros(3, 2, dtype=torch.bool))
+    torch.testing.assert_close(match.best, torch.tensor([0.5, 1 / (2 * APPROACH_FRAMES), 0.25]))
 
 
 def test_required_support_terminates_foot_first_and_skipped_legs_without_leaking_into_resets():
