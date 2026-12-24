@@ -22,7 +22,7 @@ LOAD = 50.0  # N, the same threshold as hand tracking
 SAMPLES = 3
 CONTACT_LINKS = ("left_wrist_yaw_link", "right_wrist_yaw_link", "left_ankle_roll_link", "right_ankle_roll_link")
 PAD_MOUNTS = ((0.0415, 0.003, 0.0), (0.0415, -0.003, 0.0))
-APPROACH_FRAMES = 18  # 0.6 s on each side of the first demonstrated reach, sampled at 30 Hz.
+APPROACH_FRAMES = 18  # Equal budgets for the last 0.6 s of approach and the entire recorded push.
 
 
 @wp.func

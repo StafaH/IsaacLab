@@ -198,6 +198,24 @@ def test_streamed_load_history_matches_independent_windows_across_legs_and_after
                 assert actual[j] == pytest.approx(float(expected[key]), abs=1.0e-5)
 
 
+def test_push_window_reaches_peak_pelvis_height_with_a_pad_on_the_box():
+    from course_starts import reach_and_push
+
+    height = np.arange(150, dtype=float)
+    close = np.zeros((150, 2), dtype=bool)
+    close[24:116, 0] = True
+    close[30:90, 1] = True
+    close[70:75] = False
+    height[110] = 120
+    selected = reach_and_push(close, height)
+    np.testing.assert_array_equal(selected[:APPROACH_FRAMES], np.arange(24 - APPROACH_FRAMES, 24))
+    push = selected[APPROACH_FRAMES:]
+    assert len(push) == APPROACH_FRAMES and np.all(np.diff(push) > 0)
+    assert push[0] == 24 and push[-1] == 110 and close[push].any(1).all()
+    with pytest.raises(ValueError, match="Incomplete push"):
+        reach_and_push(close[:31], height[:31])
+
+
 def test_approach_alignment_is_invariant_to_course_heading_and_translation():
     edges = torch.tensor([[0, 0, 0, 1, 0, 0.5], [1, 2, 3, 0, 1, 0.5]])
     pads = torch.tensor([[[0.1, 0.2, 0.04], [0.1, -0.2, 0.04]], [[0.8, 2.1, 3.04], [1.2, 2.1, 3.04]]])

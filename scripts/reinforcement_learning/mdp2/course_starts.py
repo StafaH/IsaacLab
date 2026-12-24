@@ -63,8 +63,8 @@ def practice_event(reset):
     return mdp2.Event(term, inputs=inputs, outputs=reset.outputs, commit=False)
 
 
-def approach(box, slab, pads):
-    """Fit a source ledge frame to the first two-hand placement on a single box."""
+def pad_geometry(box, pads):
+    """Identify poses compatible with hand support using only the top surface of the source box."""
     c, s = np.cos(box["yaw"]), np.sin(box["yaw"])
     axes = np.array([[c, -s], [s, c]])
     center = np.asarray(box["centre"])
@@ -72,6 +72,12 @@ def approach(box, slab, pads):
     top = center[2] + half[2]
     xy = (pads[..., :2] - center[:2]) @ axes
     close = (np.abs(xy) <= half[:2] + 0.01).all(2) & (np.abs(pads[..., 2] - top - PAD_RADIUS) < 0.04)
+    return axes, center, half, top, xy, close
+
+
+def approach(box, slab, pads):
+    """Fit a source ledge frame to the first two-hand placement on a single box."""
+    axes, center, half, top, xy, close = pad_geometry(box, pads)
     if not close.all(1).any():
         return None
     first = int(close.any(1).argmax())
@@ -84,6 +90,21 @@ def approach(box, slab, pads):
     origin = center[:2] + axes @ midpoint
     inward = -sign * axes[:, normal]
     return first, (*origin, top, np.arctan2(inward[1], inward[0]), top - slab)
+
+
+def reach_and_push(close, height):
+    """Sample the approach at native rate and the full lifting phase at equal progress in recorded time."""
+    contact = np.flatnonzero(close.any(1))
+    if not len(contact) or contact[0] < APPROACH_FRAMES:
+        raise ValueError("Incomplete approach to the ledge")
+    # At the end of the initial reach most of the pelvis lift is still to come.
+    # Ignore later standing poses once both hands have left the platform.
+    peak = int(height[contact].argmax())
+    if peak + 1 < APPROACH_FRAMES:
+        raise ValueError("Incomplete push at the ledge")
+    reach = np.arange(contact[0] - APPROACH_FRAMES, contact[0])
+    push = contact[np.linspace(0, peak, APPROACH_FRAMES).round().astype(int)]
+    return np.concatenate((reach, push))
 
 
 def library(folder, robot_path, names, tasks, seen, *, match=False):
@@ -119,9 +140,10 @@ def library(folder, robot_path, names, tasks, seen, *, match=False):
             first, edge = candidate
             candidates.append((i, start + max(0, first - APPROACH_FRAMES), start + first - 1, *edge))
             if match:
-                if layout["fps"] != 30 or first < APPROACH_FRAMES or first + APPROACH_FRAMES > len(rows):
-                    raise ValueError(f"Expected a complete 30 Hz approach and push in {name}")
-                window = slice(first - APPROACH_FRAMES, first + APPROACH_FRAMES)
+                if layout["fps"] != 30:
+                    raise ValueError(f"Expected a 30 Hz recording for {name}")
+                close = pad_geometry(obstacles[0], pads)[-1]
+                window = reach_and_push(close, rows[:, 2])
                 x, y, z, yaw, rise = edge
                 surface = torch.tensor([x, y, z, np.cos(yaw), np.sin(yaw), rise]).expand(2 * APPROACH_FRAMES, -1)
                 velocity = np.gradient(rows[:, :3], 1 / layout["fps"], axis=0)
