@@ -6,7 +6,7 @@
 """Does a local tracking correction help the same robot stop after a drop and continue into another climb?
 
 This diagnostic replays an unmodified frozen policy up to the edge on training-excluded
-development layouts. Eight copies start from the same captured pose and velocity. Each
+development layouts. Sixteen copies start from the same captured pose and velocity. Each
 gets the original six absolute PD targets, with or without one model-based change. All
 commands thereafter are closed-loop. This tests interventions, not deployable control.
 
@@ -23,9 +23,26 @@ import json
 from pathlib import Path
 
 import torch
-from probe_motion_dynamics import BODY, STEPS, step_size
+from probe_motion_dynamics import BODY, JOINTS, ROOT, STEPS, step_size
 
-BRANCHES = ("nominal", "gradient", "opposite", "repeat")
+BASELINE = ("nominal", "gradient", "opposite", "repeat")
+BRANCHES = (*BASELINE, "projected", "arms", "direct", "random")
+
+
+def lower_body(state):
+    """The two leg positions and velocities, pelvis orientation relative to gravity and pelvis twist."""
+    return torch.cat((state[..., :12], state[..., JOINTS : JOINTS + 12], state[..., ROOT:BODY]), dim=-1)
+
+
+def project_action(direction, terminal, actions):
+    """Remove the first-order change to the predicted lower body at the end of the command sequence."""
+    rows = [torch.autograd.grad(component.sum(), actions, retain_graph=True)[0] for component in terminal.unbind(1)]
+    jacobian = torch.stack(rows, dim=1).flatten(2)
+    # Damping accommodates constraints such as the three components of a unit gravity vector.
+    gram = jacobian @ jacobian.mT
+    gram.diagonal(dim1=1, dim2=2).add_(1.0e-6)
+    weights = torch.linalg.solve(gram, jacobian @ direction.flatten(1).unsqueeze(-1))
+    return direction - (jacobian.mT @ weights).reshape_as(direction)
 
 
 def descent_windows(tasks, eligible, reference):
@@ -43,11 +60,25 @@ def corrections(model, state, nominal, candidates):
     future = candidates[idx, 1:]
     with torch.enable_grad():
         actions = nominal.detach().requires_grad_(True)
-        loss = (model(state, actions)[:, :, :BODY] - future).square().sum()
-        (gradient,) = torch.autograd.grad(loss, actions)
+        predicted = model(state, actions)[:, :, :BODY]
+        loss = (predicted - future).square().sum()
+        (gradient,) = torch.autograd.grad(loss, actions, retain_graph=True)
+        projected = project_action(-gradient, lower_body(predicted[:, -1]), actions)
     change = step_size(-gradient)
-    branch = torch.stack((nominal, nominal + change, nominal - change, nominal), dim=1)
+    arms = -gradient.clone()
+    arms[..., :15] = 0
+    direct = future[..., :JOINTS] + future[..., JOINTS:ROOT] - nominal
+    alternatives = [nominal + step_size(d) for d in (projected, arms, direct, torch.randn_like(nominal))]
+    branch = torch.stack((nominal, nominal + change, nominal - change, nominal, *alternatives), dim=1)
     return branch.repeat(1, 2, 1, 1).flatten(0, 1), future, idx
+
+
+def branch_order(count, device):
+    """Randomize simulator slots inside each exit and return the inverse permutation for scoring."""
+    width = len(BRANCHES)
+    order = torch.rand((count // width, width), device=device).argsort(1)
+    order = (order + torch.arange(0, count, width, device=device)[:, None]).flatten()
+    return order, order.argsort()
 
 
 @torch.no_grad()
@@ -147,7 +178,10 @@ def outcomes(env, actor, robot, stage, read, commands, target, landing, default,
         lost |= terminated | truncated
         if t < STEPS:
             interrupted |= lost
-            error += (read()[:, :BODY] - target[:, t]).square().mean(1) / STEPS
+            measured = read()[:, :BODY]
+            error += (measured - target[:, t]).square().mean(1) / STEPS
+            if t == STEPS - 1:
+                terminal = lower_body(measured)
         pose = robot.data.root_link_pose_w.torch
         diff = pose[:, :3] - landing
         upright = pose[:, 3:5].square().sum(1) < 0.05
@@ -158,6 +192,7 @@ def outcomes(env, actor, robot, stage, read, commands, target, landing, default,
         continued |= ~lost & (first >= 0) & (t - first >= 30) & upright
     return {
         "tracking_error": error,
+        "terminal": terminal,
         "interrupted": interrupted,
         "held_once": best >= 30,
         "stopped": held >= 30,
@@ -169,8 +204,9 @@ def outcomes(env, actor, robot, stage, read, commands, target, landing, default,
 def summarize_exits(report):
     """Average branches within each layout first. Retain every failure for task outcomes."""
     data = report["exits"]
-    if report["args"]["probe_dynamics"] != "full" or tuple(data["branches"]) != BRANCHES:
-        raise ValueError("Expected a complete four-branch intervention per exit")
+    names = tuple(data["branches"])
+    if report["args"]["probe_dynamics"] != "full" or names not in (BASELINE, BRANCHES):
+        raise ValueError("Expected a complete intervention per exit")
     layout = torch.tensor(data["layouts"])
     interrupted = torch.tensor(data["interrupted"]).any((1, 2))
     error = torch.tensor(data["tracking_error"], dtype=torch.float64)
@@ -181,6 +217,7 @@ def summarize_exits(report):
         "tested": len(layout),
         "interrupted": int(interrupted.sum()),
         "layouts": groups.tolist(),
+        "branches": names,
     }
     for key, exit_id in (("stopped", 0), ("continued", 1)):
         success = torch.tensor(data[key], dtype=torch.float64)[:, exit_id]
@@ -194,11 +231,16 @@ def summarize_exits(report):
             "effect_by_layout": effect.tolist(),
             "effect": float(effect.mean()),
             "repeat_disagreement": float((success[:, 0] != success[:, 3]).double().mean()),
+            "rates": rates.mean(0).tolist(),
+            "effects": (rates - baseline[:, None]).mean(0).tolist(),
         }
     # Compute tracking error only where no branch reset during the intervention.
     if (~interrupted).any():
         valid = error[~interrupted].mean((0, 1))
         result["relative_tracking_error"] = (valid / ((valid[0] + valid[3]) / 2)).tolist()
+        if "terminal_error" in data:
+            values = torch.tensor(data["terminal_error"], dtype=torch.float64)
+            result["terminal_error"] = values[~interrupted].mean((0, 1)).tolist()
     return result
 
 

@@ -41,7 +41,14 @@ from course_transfer import (
 from hybrid_ppo import HybridPPO
 from make_course_walks import walk_window
 from parkour_clips import Descent
-from probe_course_exits import balanced_indices, corrections, descent_windows, summarize_exits
+from probe_course_exits import (
+    balanced_indices,
+    branch_order,
+    corrections,
+    descent_windows,
+    project_action,
+    summarize_exits,
+)
 from probe_motion_dynamics import BODY, JOINTS, STEPS, interventions, split_frames
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
 from score_identity import verify_goal_practice
@@ -798,6 +805,17 @@ def test_exit_scoring_keeps_interrupted_trials_for_success_and_weights_layouts_e
     assert score["continued"]["effect"] == 0
 
 
+def test_exit_projection_preserves_linearized_terminal_state_and_keeps_unrelated_actions():
+    actions = torch.zeros(2, STEPS, JOINTS, requires_grad=True)
+    terminal = actions[:, -1, :1] + actions[:, -1, 1:2]
+    direction = torch.ones_like(actions)
+    direction[:, -1, 1] = 0
+    projected = project_action(direction, terminal, actions)
+    torch.testing.assert_close(projected[:, -1, :2].sum(1), torch.zeros(2), atol=1.0e-6, rtol=0)
+    torch.testing.assert_close(projected[:, -1, 0], torch.full((2,), 0.5))
+    torch.testing.assert_close(projected[:, :-1], direction[:, :-1])
+
+
 def test_exit_correction_replays_the_same_action_sequence_for_stopping_and_continuing():
     tasks = torch.tensor([[0, 0, 5, 7], [1, 7, 12, 14]])
     sequence = torch.zeros(14, BODY)
@@ -810,7 +828,12 @@ def test_exit_correction_replays_the_same_action_sequence_for_stopping_and_conti
     nominal = torch.zeros(1, STEPS, JOINTS)
     controls, future, match = corrections(model, torch.zeros(1, BODY), nominal, bank)
     assert frames[match].item() == 7 and future[0, :, 0].eq(1).all()
-    torch.testing.assert_close(controls[:4], controls[4:])
+    torch.testing.assert_close(controls[:8], controls[8:])
+    order, inverse = branch_order(len(controls), controls.device)
+    torch.testing.assert_close(controls[order][inverse], controls)
+    assert (order[:8] < 8).all() and (order[8:] >= 8).all()
+    torch.testing.assert_close(controls[5], nominal[0])
+    assert controls[6, :, 0].gt(0).all()
     torch.testing.assert_close(controls[0], controls[3])
     assert controls[1, :, 0].gt(0).all() and controls[2, :, 0].lt(0).all()
 

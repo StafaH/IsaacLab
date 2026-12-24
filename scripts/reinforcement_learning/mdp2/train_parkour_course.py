@@ -1272,6 +1272,8 @@ def audit_exits(model, state, tile, reference):
         env, ppo.policy, robot, course_stage, state, edge[layout], heading[layout], SCALE, args.ema
     )
     copies = 2 * len(exits.BRANCHES)
+    if N % copies:
+        raise ValueError(f"Exit probe needs a multiple of {copies} worlds, got {N}")
     chosen, used = exits.balanced_indices(valid, len(layouts), N // copies)
     nominal = controls[start[chosen, None] + torch.arange(STEPS, device=DEVICE), chosen[:, None]] + default_joint_pos
     frames, candidates = exits.descent_windows(tasks, seen & descent, reference)
@@ -1280,26 +1282,32 @@ def audit_exits(model, state, tile, reference):
     schedule(repeated, 1, torch.arange(N, device=DEVICE) % copies < len(exits.BRANCHES))
     exits.restore(env, robot, snapshots, chosen, copies)
     target = root_pose[landing[repeated], :3] + tile_origin[tile]
+    order, inverse = exits.branch_order(N, DEVICE)
     result = exits.outcomes(
         env,
         ppo.policy,
         robot,
         course_stage,
         state,
-        commands,
+        commands[order],
         future.repeat_interleave(copies, 0),
         target,
         default_joint_pos,
         SCALE,
         args.ema,
     )
+    result = {
+        key: value[inverse].reshape(N // copies, 2, len(exits.BRANCHES), -1)[:used] for key, value in result.items()
+    }
+    terminal = result.pop("terminal")
+    result["terminal_error"] = (terminal - terminal[:, :, :1]).square().mean(-1, keepdim=True)
     return {
         "branches": exits.BRANCHES,
         "layouts": (layout[chosen[:used]] + 8200).tolist(),
         "eligible": int(valid.sum()),
         "approaches": N,
         "frames": frames[match[:used]].tolist(),
-        **{key: value.reshape(-1, 2, len(exits.BRANCHES))[:used].tolist() for key, value in result.items()},
+        **{key: value.squeeze(-1).tolist() for key, value in result.items()},
     }
 
 
