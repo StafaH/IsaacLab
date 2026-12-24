@@ -98,6 +98,7 @@ if [[ ${SOLID_BOXES:-0} == 1 ]]; then opts+=(--solid_boxes); fi
 if [[ ${FINISH_CLOCK:-0} == 1 ]]; then opts+=(--finish_clock); fi
 if [[ ${VARY_LANDINGS:-0} == 1 ]]; then opts+=(--vary_landings); fi
 if [[ -n ${MOTION_COST:-} ]]; then opts+=(--motion_cost "$MOTION_COST"); fi
+if [[ ${MOTION_ROOT:-0} == 1 ]]; then opts+=(--motion_root); fi
 if [[ -n ${STYLE_WEIGHT:-} ]]; then opts+=(--style "$STYLE_WEIGHT"); fi
 IFS=, read -ra references <<< "$up,$down$walk"
 # Each task gets the same number of complete evaluation ladders.

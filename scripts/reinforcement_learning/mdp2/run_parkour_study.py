@@ -97,6 +97,7 @@ def run(script: str, *args, log: Path | None = None, **settings):
         "FINISH_CLOCK",
         "VARY_LANDINGS",
         "MOTION_COST",
+        "MOTION_ROOT",
         "STYLE_WEIGHT",
         "WALK_REFERENCES",
         "FINE_PHYSICS",

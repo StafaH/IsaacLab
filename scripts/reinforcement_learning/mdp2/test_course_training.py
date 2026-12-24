@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 import run_parkour_study as study
 import torch
-from course_matching import HeightMatching, MotionSupport, clip_step
+from course_matching import HeightMatching, MotionSupport, clip_step, pelvis_motion
 from course_outcomes import (
     DropHistory,
     FinishClock,
@@ -743,6 +743,20 @@ def test_motion_audit_compares_whole_intervals_and_separates_arrival_from_the_ho
     frames[1, 3] = 1
     frames[3, 0] = 1
     assert approach_length(frames, np.zeros((3, 3))) == 2
+
+
+def test_pelvis_matching_is_invariant_to_course_heading_but_detects_a_backward_lean():
+    # Same forward movement along +x and +y, then a backward lean with the same local forward velocity.
+    half = 0.5**0.5
+    pose = torch.zeros(3, 7)
+    pose[:, 3:] = torch.tensor([[0, 0, 0, 1], [0, 0, half, half], [0, -half, 0, half]])
+    pose[1, :3] = torch.tensor([2, 3, 4])
+    velocity = torch.zeros(3, 6)
+    velocity[:, :3] = torch.eye(3)
+    features = pelvis_motion(pose, velocity, 0.1)
+    torch.testing.assert_close(features[0], features[1])
+    torch.testing.assert_close(features[0, 3:], features[2, 3:])
+    assert not torch.allclose(features[0, :3], features[2, :3])
 
 
 def test_height_matching_counts_each_loss_once_and_forgets_the_previous_interval():
