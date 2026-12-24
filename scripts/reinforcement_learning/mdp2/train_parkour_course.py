@@ -334,6 +334,9 @@ parser.add_argument(
     help="Cost per second per rad² from the closest training motion in goal worlds",
 )
 parser.add_argument("--motion_root", action="store_true", help="Match pelvis tilt and velocity with the joint motion")
+parser.add_argument(
+    "--motion_envelope", action="store_true", help="Charge the worst posture deviation beyond the training clip ranges"
+)
 parser.add_argument("--route_preview", action="store_true", help="Show the actor the leg after its current target")
 parser.add_argument("--stop_practice", action="store_true", help="End half of short course practice at the next goal")
 parser.add_argument(
@@ -427,6 +430,8 @@ if args.probe_dynamics and (not args.out or args.frozen or args.load or args.ran
     parser.error("A dynamics audit needs --out, positive --style_scene, no randomization and no checkpoint")
 if args.motion_root and not args.motion_cost:
     parser.error("--motion_root requires --motion_cost")
+if args.motion_envelope and not args.motion_root:
+    parser.error("--motion_envelope requires --motion_root")
 if not 0.0 <= args.motion_cost < math.inf or (args.motion_cost and args.frozen):
     parser.error("Motion cost must be finite, nonnegative and used only during training")
 if args.contact_regions and not (args.frozen and args.first_episode):
@@ -1504,6 +1509,11 @@ motion = None
 if args.motion_cost:
     horizon = 3 * env.step_dt
     pelvis = None
+    if args.motion_envelope:
+        from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
+
+        if tuple(robot.joint_names[i] for i in moved) != tuple(CSV_JOINTS):
+            parser.error("The posture envelope requires G1 CSV joint order")
     if args.motion_root:
         pelvis = pelvis_motion(root_pose, arrays[mdp2.term_state(START, "clip_root_vel")].torch, horizon)
     motion = MotionSupport(
@@ -1512,6 +1522,7 @@ if args.motion_cost:
         arrays[mdp2.term_state(START, "clip_joint_vel")].torch[:, moved],
         horizon=horizon,
         pelvis=pelvis,
+        envelope=args.motion_envelope,
     )
     motion_totals = zeros(2)
     print(f"MOTION {motion.reference.shape[1]} frames, horizon {motion.horizon} s, cost {args.motion_cost}")

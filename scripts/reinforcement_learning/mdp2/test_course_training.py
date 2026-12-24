@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 import run_parkour_study as study
 import torch
-from course_matching import HeightMatching, MotionSupport, clip_step, pelvis_motion
+from course_matching import HeightMatching, MotionSupport, clip_step, g1_posture, pelvis_motion
 from course_outcomes import (
     DropHistory,
     FinishClock,
@@ -753,6 +753,43 @@ def test_motion_matching_excludes_outside_frames_and_pairs_pose_with_its_own_vel
     support = MotionSupport(tasks, pose, velocity, horizon=0.1)
     actual = support.error(pose, velocity, torch.tensor([True, True, True, False]))
     torch.testing.assert_close(actual, torch.tensor([1.0, 0.0, 0.0, 0.0]))
+
+
+def test_g1_posture_resolves_all_three_waist_rotations_in_the_pelvis_frame():
+    from scipy.spatial.transform import Rotation
+
+    joint = torch.zeros(2, 29)
+    joint[:, 12:15] = torch.tensor([[0.5, -0.3, 0.2], [-0.2, 0.1, 0.3]])
+    root = Rotation.from_euler("XYZ", [[0.1, 0.2, 1.1], [0.3, -0.4, -2.0]])
+    torso = root * Rotation.from_euler("ZXY", joint[:, 12:15].numpy())
+    pose = torch.zeros(2, 7)
+    pose[:, 3:] = torch.from_numpy(root.as_quat())
+    body = g1_posture(joint, pelvis_motion(pose, torch.zeros(2, 6), 0.1))
+    np.testing.assert_allclose(body[:, -3:], torso.inv().apply([0, 0, 1]), atol=1e-6)
+
+
+def test_posture_envelope_catches_compounded_lean_and_excludes_held_out_extremes_and_resets():
+    # Training includes a 30 degree lean at either joint separately. Only a held-out
+    # frame leans at both. The combined 60 degree torso tilt crosses the demonstrated range.
+    task = torch.tensor([[0, 0, 1, 2]])
+    joint = torch.zeros(3, 29)
+    joint[[0, 2], 14] = -torch.pi / 6
+    pelvis = torch.zeros(3, 9)
+    pelvis[0, 2] = 2
+    pelvis[1:, 0] = 1
+    pelvis[1:, 2] = 3**0.5
+    velocity = torch.zeros_like(joint)
+    base = MotionSupport(task, joint, velocity, 0.1, pelvis)
+    bounded = MotionSupport(task, joint, velocity, 0.1, pelvis, envelope=True)
+    valid = torch.tensor([True, True, True])
+    # The largest deviation here is in the forward and vertical components of up.
+    delta = bounded.error(joint, velocity, valid, pelvis) - base.error(joint, velocity, valid, pelvis)
+    torch.testing.assert_close(delta, torch.tensor([0.0, 0.0, ((3**0.5 - 1) / 2) ** 2]))
+    joint[2, 5] = 0.8
+    delta = bounded.error(joint, velocity, valid, pelvis) - base.error(joint, velocity, valid, pelvis)
+    torch.testing.assert_close(delta, torch.tensor([0.0, 0.0, 0.64]))
+    valid[2] = False
+    assert bounded.error(joint, velocity, valid, pelvis)[2] == 0
 
 
 def test_motion_audit_compares_whole_intervals_and_separates_arrival_from_the_hold():

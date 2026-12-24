@@ -26,10 +26,28 @@ def pelvis_motion(pose, velocity, horizon: float):
     return 2 * torch.cat((local[:, 0], (horizon / 0.4) * local[:, 1], horizon * local[:, 2]), dim=1)
 
 
+def g1_posture(joints, pelvis):
+    """Joint angles and gravity alignment of both trunk links in G1 CSV order.
+
+    The pelvis feature starts with twice the local world-up vector. Rotate that vector into
+    the torso frame by the inverse of the G1 waist chain (yaw Z, roll X, pitch Y). Using
+    both vectors captures compounded lean even when individual joint angles are plausible.
+    """
+    up = pelvis[:, :3] * 0.5
+    x, y, z = up.unbind(1)
+    waist = joints[:, 12:15]
+    cy, cr, cp = waist.cos().unbind(1)
+    sy, sr, sp = waist.sin().unbind(1)
+    x, y = cy * x + sy * y, cy * y - sy * x
+    y, z = cr * y + sr * z, cr * z - sr * y
+    torso = torch.stack((cp * x - sp * z, y, sp * x + cp * z), dim=1)
+    return torch.cat((joints, up, torso), dim=1)
+
+
 class MotionSupport:
     """Distance to a single demonstrated pose and its simultaneous velocity, independent of clip phase."""
 
-    def __init__(self, tasks, joint_pos, joint_vel, horizon: float, pelvis=None):
+    def __init__(self, tasks, joint_pos, joint_vel, horizon: float, pelvis=None, envelope=False):
         # The caller supplies only eligible tracking tasks. Up and down windows may overlap.
         windows = [torch.arange(begin, end, device=joint_pos.device) for _, begin, _, end in tasks.tolist()]
         if not windows:
@@ -41,15 +59,27 @@ class MotionSupport:
             reference = torch.cat((reference, pelvis[frames]), dim=1)
         self.reference = reference.T.contiguous()
         self.bias = reference.square().sum(1)
+        self.envelope = envelope
+        if envelope:
+            if pelvis is None or joint_pos.shape[1] != 29:
+                raise ValueError("The posture envelope requires G1 joints and pelvis motion")
+            posture = g1_posture(joint_pos[frames], pelvis[frames])
+            self.lower, self.upper = torch.aminmax(posture, dim=0)
 
     def error(self, joint_pos, joint_vel, valid, pelvis=None):
-        """Mean squared joint error in rad², including velocity differences over the chosen horizon."""
+        """Mean squared tracking error plus the optional worst excursion outside demonstrated ranges."""
         state = torch.cat((joint_pos, self.horizon * joint_vel), dim=1)
         if pelvis is not None:
             state = torch.cat((state, pelvis), dim=1)
         # Expand the squared distance to avoid materializing worlds x frames x joints.
         nearest = torch.addmm(self.bias, state, self.reference, alpha=-2).amin(dim=1)
         error = (state.square().sum(1) + nearest).clamp_min(0) / joint_pos.shape[1]
+        if self.envelope:
+            posture = g1_posture(joint_pos, pelvis)
+            # A single extreme bend should not be diluted across 29 joints. Inside the
+            # training envelope the original nearest-frame objective is unchanged.
+            outside = posture - torch.clamp(posture, min=self.lower, max=self.upper)
+            error = error + outside.square().amax(dim=1)
         return torch.where(valid, error, 0.0)
 
 
