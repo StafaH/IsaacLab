@@ -153,3 +153,31 @@ def test_practice_starts_exclude_full_courses_tracking_evaluation_and_incompatib
     starts.start(torch.arange(256) == selected[0])
     assert starts.running.sum() == 1
     assert starts.log()["resets"] == [0, 1]
+
+
+def test_required_support_terminates_foot_first_and_skipped_legs_without_leaking_into_resets():
+    table = torch.tensor([[0, 0, 0, 1, 0, 0.5], [0, 0, 0, 1, 0, 0.3]], dtype=torch.float32)
+    missed = torch.zeros(5)
+    state = ClimbSupport(table, 5, delay=10, missed=missed)
+    links = torch.zeros(5, 4, 7)
+    links[..., 6] = 1
+    links[:, 0, :3] = torch.tensor([0.07, 0.19, 0.04])
+    frame = torch.tensor([0, 0, 0, 0, 1])
+    force = torch.zeros(5, 4)
+    reset = torch.zeros(5, dtype=torch.bool)
+    advance = reset.clone()
+    # World 0 plants the hand in time. World 1 waits until the foot lands.
+    force[0, 0] = 65
+    for _ in range(3):
+        state.step(frame, torch.zeros(5, 3), links, force, reset, advance)
+    assert not missed.any()
+    force[1, 0] = 90
+    force[:, 2] = 100
+    reset[2] = True
+    # World 3 advanced directly onto a lower step, skipping the hand requirement.
+    frame[3] = 1
+    advance[3] = True
+    state.step(frame, torch.zeros(5, 3), links, force, reset, advance)
+    assert missed.tolist() == [0, 1, 0, 1, 0]
+    state.step(frame, torch.zeros(5, 3), links, force, ~torch.zeros_like(reset), advance)
+    assert not missed.any()

@@ -11,6 +11,8 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import warp as wp
+from isaaclab_experimental import mdp2
 
 from isaaclab.utils.math import quat_apply
 
@@ -19,6 +21,16 @@ PAD_RADIUS = 0.04
 LOAD = 50.0  # N, the same threshold as hand tracking
 SAMPLES = 3
 CONTACT_LINKS = ("left_wrist_yaw_link", "right_wrist_yaw_link", "left_ankle_roll_link", "right_ankle_roll_link")
+
+
+@wp.func
+def _missed_support(world: int, missed: wp.array(dtype=float)) -> bool:
+    return missed[world] > 0.5
+
+
+def support_termination():
+    """Consume the post-step contact decision on the next MDP2 transition."""
+    return mdp2.Termination(mdp2.Term(warp=_missed_support, state={"missed": mdp2.State(persistent=True)}), inputs={})
 
 
 def ledges(layout, poses):
@@ -94,8 +106,9 @@ class ClimbSupport:
     hand separately. Alternating impacts cannot complete one continuous contact.
     """
 
-    def __init__(self, table, count, delay):
+    def __init__(self, table, count, delay, missed=None):
         self.table = table
+        self.missed = missed
         self.mounts = table.new_tensor([[0.0415, 0.003, 0.0], [0.0415, -0.003, 0.0]])
         self.foot = torch.zeros(count, device=table.device, dtype=torch.bool)
         self.active = torch.zeros_like(self.foot)
@@ -109,6 +122,10 @@ class ClimbSupport:
         """Return the clearance multiplier and a one-time bonus per hand before either foot lands."""
         edge = self.table[frame]
         active = (edge[:, 5] >= MIN_RISE) & ~reset
+        if self.missed is not None:
+            # The advanced flag belongs to the previous target. A leap over the top
+            # with no detected upper foot contact must also satisfy the support order.
+            skipped = advanced & self.active & (self.best[:, 2:] < 1).all(1)
         fresh = ~self.active | advanced | ~active
         self.foot &= ~fresh
         self.streak.masked_fill_(fresh[:, None], 0)
@@ -125,6 +142,8 @@ class ClimbSupport:
         gain = (best - self.best).sum(1) / 3
         old, new = self.best[:, 2:], best[:, 2:]
         loaded = (new == 1).any(1)
+        if self.missed is not None:
+            self.missed.copy_(~reset & (skipped | (self.foot & ~loaded)))
         events = torch.stack(
             (
                 fresh & active,

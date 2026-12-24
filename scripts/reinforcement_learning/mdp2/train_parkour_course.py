@@ -45,7 +45,7 @@ from course_outcomes import (
     set_drop_targets,
     stillness,
 )
-from course_support import CONTACT_LINKS, ClimbSupport, course_ledges
+from course_support import CONTACT_LINKS, ClimbSupport, course_ledges, support_termination
 from course_transfer import (
     CourseLadder,
     CourseTransfer,
@@ -272,6 +272,9 @@ parser.add_argument(
 )
 parser.add_argument(
     "--support_starts", action="store_true", help="Initialize some short practices from aligned training approaches"
+)
+parser.add_argument(
+    "--require_support", action="store_true", help="Terminate a training climb if a foot lands before wrist support"
 )
 parser.add_argument(
     "--ee_lost", type=float, default=0.0, help="Hand or foot height error that ends a tracking episode [m] (0: none)"
@@ -591,6 +594,10 @@ if args.support_starts:
     import course_starts
 
     cfg.task.events["approach"] = course_starts.practice_event(cfg.task.events["start_episode"])
+if args.require_support:
+    if not args.support_climbs or args.frozen or args.recovery_steps < 2:
+        parser.error("--require_support needs hand-support training with delayed placement credit")
+    cfg.task.terminations["missed_support"] = support_termination()
 env = gym.make(TASK, cfg=cfg).unwrapped
 arrays = env.state.arrays
 pending = arrays[mdp2.term_state(START, "pending")].torch
@@ -1721,7 +1728,10 @@ if args.support_climbs:
     support_sensor = env.scene["contact_forces"]
     support_ids = [support_sensor.sensor_names.index(link) for link in CONTACT_LINKS]
     support_links = [body_names.index(link) for link in CONTACT_LINKS]
-    support = ClimbSupport(ledge_table, T, args.recovery_steps)
+    missed = (
+        arrays[mdp2.term_state("terminations.missed_support", "missed")].torch[:T] if args.require_support else None
+    )
+    support = ClimbSupport(ledge_table, T, args.recovery_steps, missed)
 if args.recovery_steps:
     if args.recovery_steps < 0 or not args.progress:
         parser.error("--recovery_steps requires a positive delay and --progress")
