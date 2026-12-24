@@ -45,6 +45,7 @@ from course_outcomes import (
     set_drop_targets,
     stillness,
 )
+from course_support import CONTACT_LINKS, ClimbSupport, course_ledges
 from course_transfer import (
     CourseLadder,
     CourseTransfer,
@@ -266,6 +267,9 @@ parser.add_argument(
 )
 parser.add_argument("--hard", type=float, default=0.0, help="Factor on the exponential cost of forces past 500 N")
 parser.add_argument("--hands", type=float, default=0.0, help="Weight of the hand contact reward of tracking worlds")
+parser.add_argument(
+    "--support_climbs", action="store_true", help="Require loaded wrist support before foot clearance on high ledges"
+)
 parser.add_argument(
     "--ee_lost", type=float, default=0.0, help="Hand or foot height error that ends a tracking episode [m] (0: none)"
 )
@@ -1640,6 +1644,8 @@ if args.course_trace:
     recorded = slice(T, T + replicas)
     trace_origin = tile_origin[tasks[eval_task[:replicas], 0]]
     trace_sensor = env.scene["contact_forces"]
+    trace_contact_ids = [trace_sensor.sensor_names.index(link) for link in CONTACT_LINKS]
+    trace_vertical = []
     trace_length = torch.zeros(replicas, dtype=torch.long, device=DEVICE)
     trace_success = torch.zeros(replicas, dtype=torch.bool, device=DEVICE)
     trace_stable = torch.zeros_like(trace_success)
@@ -1681,6 +1687,14 @@ if args.foot_clearance or args.landing:
     ankles = [body_names.index(f"{side}_ankle_roll_link") for side in ("left", "right")]
     best_clearance = zeros(T, 2)
     best_landing = zeros(T, 2)
+support = None
+if args.support_climbs:
+    if not args.foot_clearance or not args.full_courses or args.frozen:
+        parser.error("--support_climbs requires course training with foot clearance")
+    support_sensor = env.scene["contact_forces"]
+    support_ids = [support_sensor.sensor_names.index(link) for link in CONTACT_LINKS]
+    support_links = [body_names.index(link) for link in CONTACT_LINKS]
+    support = ClimbSupport(course_ledges(MOTIONS_DIR, names, tasks, stride, root_pose), T, args.recovery_steps)
 if args.recovery_steps:
     if args.recovery_steps < 0 or not args.progress:
         parser.error("--recovery_steps requires a positive delay and --progress")
@@ -1773,6 +1787,8 @@ def prepare_finish():
         loads = trace_sensor.data.net_normal_forces_w_history.torch[recorded].norm(dim=-1).amax(1)
         frame = torch.cat((pose, joints, stage[recorded, None], loads), dim=1)
         trace_frames.append(frame.masked_fill(~opening[recorded, None], torch.nan))
+        vertical = trace_sensor.data.net_normal_forces_w_history.torch[recorded, 0, trace_contact_ids, 2]
+        trace_vertical.append(vertical.masked_fill(~opening[recorded, None], torch.nan))
         trace_length.add_(opening[recorded])
     if args.drop_audit:
         feet = robot.data.body_link_pose_w.torch[T:, foot_links, :3]
@@ -1947,6 +1963,17 @@ def rollout(obs):
                 deficit = (goal[:, None, 2] - 0.69 - feet[..., 2]).clamp_min(0)
                 score = torch.exp(-((horizontal / 0.65).square() + 6.0 * deficit))
                 score = torch.where(ascent[:, None], score.nan_to_num(), 0.0)
+                if support is not None:
+                    multiplier, placement = support.step(
+                        frame.long(),
+                        tile_origin[meta["tile"][:T]],
+                        robot.data.body_link_pose_w.torch[:T, support_links, :7],
+                        support_sensor.data.net_normal_forces_w_history.torch[:T, 0, support_ids, 2],
+                        reset,
+                        waypoint > 0,
+                    )
+                    score = score * multiplier[:, None]
+                    learned[:T] += args.foot_clearance * placement
                 best_clearance.masked_fill_((reset | (waypoint > 0))[:, None], 0.0)
                 shaping += args.foot_clearance * (score - best_clearance).clamp_min(0).sum(1)
                 best_clearance.copy_(torch.maximum(best_clearance, score))
@@ -2336,6 +2363,8 @@ for k in range(1, args.iterations + 1):
             motion_totals.zero_()
         if paired is not None:
             row["practice"] = paired.log()
+        if support is not None:
+            row["climb_support"] = support.log()
         if style is not None:
             # The discriminator's mean output on the clips and on the goal worlds, and the goal worlds' style reward.
             row["style"] = {**style.log, "reward": (style_seen[0] / style_seen[1].clamp(min=1.0)).item()}
@@ -2455,6 +2484,8 @@ if args.course_trace:
     np.savez_compressed(
         args.course_trace,
         frames=torch.stack(trace_frames).cpu().numpy(),
+        vertical_forces=torch.stack(trace_vertical).cpu().numpy(),
+        vertical_links=np.array(CONTACT_LINKS),
         length=trace_length.cpu().numpy(),
         success=trace_success.cpu().numpy(),
         stable=trace_stable.cpu().numpy(),

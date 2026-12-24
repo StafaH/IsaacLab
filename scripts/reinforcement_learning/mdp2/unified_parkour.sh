@@ -103,6 +103,7 @@ if [[ ${VARY_LANDINGS:-0} == 1 ]]; then opts+=(--vary_landings); fi
 if [[ -n ${MOTION_COST:-} ]]; then opts+=(--motion_cost "$MOTION_COST"); fi
 if [[ ${MOTION_ROOT:-0} == 1 ]]; then opts+=(--motion_root); fi
 if [[ ${MOTION_ENVELOPE:-0} == 1 ]]; then opts+=(--motion_envelope); fi
+if [[ ${HAND_SUPPORT:-0} == 1 ]]; then opts+=(--hands 1 --support_climbs); fi
 if [[ -n ${STYLE_WEIGHT:-} ]]; then opts+=(--style "$STYLE_WEIGHT"); fi
 grace=10
 if [[ -n ${PROBE_DYNAMICS:-} ]]; then

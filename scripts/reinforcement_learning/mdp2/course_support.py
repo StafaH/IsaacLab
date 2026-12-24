@@ -1,0 +1,153 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+
+"""Reward and audit hand support before foot placement on tall generated G1 ledges."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from isaaclab.utils.math import quat_apply
+
+MIN_RISE = 0.45
+PAD_RADIUS = 0.04
+LOAD = 50.0  # N, the same threshold as hand tracking
+SAMPLES = 3
+CONTACT_LINKS = ("left_wrist_yaw_link", "right_wrist_yaw_link", "left_ankle_roll_link", "right_ankle_roll_link")
+
+
+def ledges(layout, poses):
+    """Per destination, return leading edge center, approach direction and actual change of surface height.
+
+    Generated climbs approach perpendicular to the destination face. A turn on the same
+    platform or a change in the reference pelvis height must never trigger a climb.
+    """
+    result = np.zeros((len(poses), 6), dtype=np.float32)
+    for box in layout["boxes"]:
+        center, size = np.asarray(box["centre"]), np.asarray(box["size"])
+        c, s = np.cos(box["yaw"]), np.sin(box["yaw"])
+        rotation = np.array([[c, -s], [s, c]])
+        local = (poses[:, :2] - center[:2]) @ rotation
+        top = center[2] + size[2] / 2
+        inside = (np.abs(local) <= size[:2] / 2).all(1) & (top > result[:, 2])
+        x, y, z, w = poses[inside, 3:7].T
+        yaw = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        forward = np.column_stack((np.cos(yaw), np.sin(yaw)))
+        axes = forward @ rotation
+        main = np.abs(axes).argmax(1)
+        direction = rotation.T[main] * np.sign(np.take_along_axis(axes, main[:, None], axis=1))
+        result[inside, :2] = center[:2] - direction * (size[main, None] / 2)
+        result[inside, 2] = top
+        result[inside, 3:5] = direction
+    result[1:, 5] = np.diff(result[:, 2])
+    return result
+
+
+def course_ledges(folder, names, tasks, stride, poses):
+    """Index course geometry by the same destination frame as the active MDP2 waypoint."""
+    table = np.zeros((len(poses), 6), dtype=np.float32)
+    local = poses.cpu().numpy()
+    for name, (_, start, last, _), gap in zip(names, tasks.tolist(), stride.tolist(), strict=True):
+        if gap:
+            clip, level, _ = name.split()
+            layout = json.loads((Path(folder) / f"{clip}_{level}.json").read_text())
+            indices = slice(start, last + 1, gap)
+            table[indices] = ledges(layout, local[indices])
+    return torch.as_tensor(table, device=poses.device)
+
+
+def pad_centers(wrists, mounts):
+    """World centers of the two rubber spheres on the 29 DoF G1 asset."""
+    return wrists[..., :3] + quat_apply(wrists[..., 3:7], mounts.expand_as(wrists[..., :3]))
+
+
+def placements(points, edge, force):
+    """Score a bilateral reach and detect load on this top face, excluding the side wall and the floor.
+
+    The first two points are wrist pads, followed by the ankles. Positions use the
+    same origin as the edge. Forces are signed world vertical components in newtons.
+    """
+    delta = points - edge[:, None, :3]
+    dx, dy = edge[:, 3:5].unbind(1)
+    x = delta[..., 0] * dx[:, None] + delta[..., 1] * dy[:, None]
+    y = delta[..., 1] * dx[:, None] - delta[..., 0] * dy[:, None]
+    z = delta[..., 2]
+    # Typical inset and separation in the five single-step training demonstrations.
+    lateral = torch.stack((y[:, 0] - 0.19, y[:, 1] + 0.19), dim=1)
+    distance2 = (x[:, :2] - 0.11).square() + lateral.square() + (z[:, :2] - PAD_RADIUS).square()
+    reach = torch.exp(-distance2 / 0.30**2)
+    on_top = (x[:, :2] >= 0) & (x[:, :2] < 0.55) & (y[:, :2].abs() < 0.60)
+    pad = on_top & ((z[:, :2] - PAD_RADIUS).abs() < 0.03) & (force[:, :2] >= LOAD)
+    foot = (x[:, 2:] > -0.14) & (z[:, 2:].abs() < 0.16) & (force[:, 2:] >= LOAD)
+    return reach, pad, foot.any(1)
+
+
+class ClimbSupport:
+    """Split the existing two-foot clearance budget among reaching, loading and stepping.
+
+    A foot on the upper platform closes the window for initiating support. Track each
+    hand separately. Alternating impacts cannot complete one continuous contact.
+    """
+
+    def __init__(self, table, count, delay):
+        self.table = table
+        self.mounts = table.new_tensor([[0.0415, 0.003, 0.0], [0.0415, -0.003, 0.0]])
+        self.foot = torch.zeros(count, device=table.device, dtype=torch.bool)
+        self.active = torch.zeros_like(self.foot)
+        self.streak = table.new_zeros(count, 2)
+        self.best = table.new_zeros(count, 4)
+        self.pending = table.new_zeros(delay, count)
+        self.totals = table.new_zeros(6)
+
+    def step(self, frame, origin, links, force, reset, advanced):
+        """Return the clearance multiplier and a one-time bonus per hand before either foot lands."""
+        edge = self.table[frame]
+        active = (edge[:, 5] >= MIN_RISE) & ~reset
+        fresh = ~self.active | advanced | ~active
+        self.foot &= ~fresh
+        self.streak.masked_fill_(fresh[:, None], 0)
+        self.best.masked_fill_(fresh[:, None], 0)
+        centers = pad_centers(links[:, :2], self.mounts)
+        points = torch.cat((centers, links[:, 2:, :3]), dim=1) - origin[:, None]
+        reach, pad, foot = placements(points, edge, force)
+        self.foot |= foot & active
+        open_hand = active & ~self.foot
+        self.streak.copy_(torch.where(open_hand[:, None] & pad, self.streak + 1, 0))
+        now = torch.cat((reach, (self.streak / SAMPLES).clamp_max(1)), dim=1)
+        now = torch.where(open_hand[:, None], now.nan_to_num(), 0.0)
+        best = torch.maximum(self.best, now)
+        gain = (best - self.best).sum(1) / 3
+        old, new = self.best[:, 2:], best[:, 2:]
+        loaded = (new == 1).any(1)
+        self.totals += torch.stack(
+            (
+                fresh & active,
+                (best[:, :2].amax(1) > 0.8) & (self.best[:, :2].amax(1) <= 0.8),
+                (new > 0).any(1) & (old == 0).all(1),
+                loaded & (old < 1).all(1),
+                (new == 1).all(1) & (old < 1).any(1),
+                open_hand & pad.any(1),
+            )
+        ).sum(1)
+        self.best.copy_(best)
+        self.active.copy_(active)
+        # Keep the survival delay, allowing a bent trunk during the reach and support.
+        if len(self.pending):
+            self.pending.masked_fill_(reset[None], 0)
+            paid = self.pending[0].clone()
+            self.pending.copy_(self.pending.roll(-1, dims=0))
+            self.pending[-1].copy_(gain)
+            gain = paid
+        return torch.where(active, loaded.float() / 3, 1.0), gain
+
+    def log(self):
+        """Count new events within an interval. A leg can straddle two intervals."""
+        names = ("eligible", "reached", "touched", "supported", "both", "loaded_frames")
+        values = dict(zip(names, self.totals.long().tolist(), strict=True))
+        self.totals.zero_()
+        return values
