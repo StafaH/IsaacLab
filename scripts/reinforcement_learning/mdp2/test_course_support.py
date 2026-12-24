@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 from course_support import ClimbSupport, ledges, placements
+from score_hand_support import measure_leg, ordered_support
 
 
 def test_ledges_are_measured_from_supporting_faces_after_a_turn():
@@ -87,3 +88,29 @@ def test_survival_delay_never_pays_a_new_episode_for_previous_contact():
     ]
     assert gains[:4] == [0, 0, 0, 0]
     assert gains[-1] > 0
+
+
+def test_recorded_support_excludes_late_hand_placement_and_double_counting_rise():
+    hands = np.array([[1, 1], [1, 1], [1, 1], [1, 0], [0, 0], [0, 1], [0, 1], [0, 1]], dtype=bool)
+    feet = np.arange(8) >= 3
+    height = np.array([1.0, 1.2, 1.1, 1.3, 1.3, 1.4, 1.5, 1.6])
+    result = ordered_support(hands, feet, height, hands * 70.0)
+    assert result["bilateral"] and result["first_foot"] == 3
+    assert result["support_intervals"] == 3
+    assert result["supported_rise_m"] == pytest.approx(0.3)
+    feet[2] = True
+    early = ordered_support(hands, feet, height, hands * 70.0)
+    assert early["touched"] and not early["supported"] and early["supported_rise_m"] == 0
+
+
+def test_recorded_hand_load_requires_the_destination_face_and_an_upward_reaction():
+    edge = np.array([3.0, 2, 1, 0, 1, 0.5])
+    points = np.zeros((4, 4, 3))
+    points[:, 0] = [3.18, 2.1, 1.04]
+    points[:, 1] = [2.82, 1.9, 1.04]
+    forces = np.tile([-90.0, 80, 0, 0], (4, 1))
+    height = np.linspace(0.8, 1.1, 4)
+    assert not measure_leg(edge, points, forces, height)["touched"]
+    result = measure_leg(edge, points, np.abs(forces), height)
+    assert result["supported"] and not result["bilateral"]
+    assert result["first_hand"] == 0 and result["first_foot"] is None

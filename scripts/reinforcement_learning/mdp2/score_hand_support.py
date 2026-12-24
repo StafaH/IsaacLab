@@ -1,0 +1,135 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+
+"""Measure load-bearing hand use separately from reaching a G1 course waypoint.
+
+Pass the evaluation motion folder, G1 rubber USD and one or more COURSE_TRACE files.
+One row per attempted tall ascent, including falls, is returned for each first-replica
+trajectory. A hand must press down on the destination surface before a foot loads it.
+A trace of force magnitudes alone cannot establish the direction of support.
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+from course_support import CONTACT_LINKS, LOAD, MIN_RISE, PAD_RADIUS, SAMPLES, ledges
+from parkour_clips import link_poses
+
+
+def ordered_support(hands, feet, height, force):
+    """Measure continuous contact, retaining only runs starting with support before first foot load.
+
+    Count an interval once if either hand carries load. Sum the signed change in pelvis
+    height on these intervals so that bouncing in place cannot accumulate upward travel.
+    """
+    n = len(height)
+    first = int(feet.argmax()) if feet.any() else n
+    kept = np.zeros_like(hands)
+    for side in range(2):
+        change = np.diff(hands[:, side].astype(int), prepend=0, append=0)
+        for start, end in zip(np.flatnonzero(change == 1), np.flatnonzero(change == -1), strict=True):
+            if min(first, end) - start >= SAMPLES:
+                kept[start:end, side] = True
+    shared = (kept[1:] & kept[:-1]).any(1)
+    both = kept.all(1)
+    return {
+        "touched": bool(hands[:first].any()),
+        "supported": bool(kept.any()),
+        "bilateral": bool(n >= SAMPLES and np.lib.stride_tricks.sliding_window_view(both, SAMPLES).all(1).any()),
+        "support_intervals": int(shared.sum()),
+        "supported_rise_m": float(np.diff(height)[shared].sum()),
+        "peak_hand_n": float(force.max(initial=0)),
+        "first_hand": int(kept.any(1).argmax()) if kept.any() else None,
+        "first_foot": first if first < n else None,
+    }
+
+
+def measure_leg(edge, points, vertical, height):
+    """Screen world vertical loads by top-face geometry at the same control frame."""
+    delta = points - edge[:3]
+    x, y = edge[3:5]
+    forward = delta[..., 0] * x + delta[..., 1] * y
+    lateral = delta[..., 1] * x - delta[..., 0] * y
+    on_top = (forward[:, :2] >= 0) & (forward[:, :2] < 0.55) & (np.abs(lateral[:, :2]) < 0.60)
+    hands = on_top & (np.abs(delta[:, :2, 2] - PAD_RADIUS) < 0.03) & (vertical[:, :2] >= LOAD)
+    feet = (forward[:, 2:] > -0.14) & (np.abs(delta[:, 2:, 2]) < 0.16) & (vertical[:, 2:] >= LOAD)
+    return ordered_support(hands, feet.any(1), height, vertical[:, :2])
+
+
+def check_trace(path, motions, robot):
+    """Reconstruct wrist pads from the asset and poses, independently of the training reward history."""
+    from pxr import UsdGeom
+
+    from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
+
+    data = np.load(path)
+    if "vertical_forces" not in data or not np.isclose(data["step_dt"], 1 / 30):
+        raise ValueError("Expected 30 Hz traces with signed vertical forces")
+    order = [data["vertical_links"].tolist().index(name) for name in CONTACT_LINKS]
+    joints = list(range(7)) + [7 + data["joint_names"].tolist().index(name) for name in CSV_JOINTS]
+    mounts = []
+    for name in CONTACT_LINKS[:2]:
+        wrist = robot.GetDefaultPrim().GetChild(name)
+        pad = wrist.GetChild("rubber_hand")
+        if not pad or not np.isclose(UsdGeom.Sphere(pad).GetRadiusAttr().Get(), PAD_RADIUS):
+            raise ValueError("Expected the G1 rubber wrist pad asset")
+        transform, _ = UsdGeom.XformCache().ComputeRelativeTransform(pad, wrist)
+        mounts.append(np.asarray(transform.ExtractTranslation()))
+    frames = data["frames"]
+    loads = data["vertical_forces"]
+    rows = []
+    for i, task in enumerate(data["task_names"][data["eval_task"]]):
+        clip, level, kind = task.split()
+        if kind != "course":
+            continue
+        layout = json.loads((motions / f"{clip}_{level}.json").read_text())
+        route = layout["course"]
+        points = np.loadtxt(motions / f"{clip}_{level}.csv", delimiter=",")
+        poses = points[route["first"] :: route["stride"]][: route["waypoints"]]
+        sample = frames[: data["length"][i], i]
+        force = loads[: len(sample), i][:, order]
+        if not len(sample) or not np.isfinite(sample[:, :37]).all() or not np.isfinite(force).all():
+            raise ValueError(f"Missing pose or load for {task}")
+        stages = sample[:, 36]
+        if stages[0] or not np.isin(np.diff(stages), [0, 1]).all():
+            raise ValueError("Expected continuous course attempts starting at the first leg")
+        for leg, edge in enumerate(ledges(layout, poses)[1:]):
+            if edge[5] < MIN_RISE or leg > stages[-1]:
+                continue
+            mask = stages == leg
+            state = sample[mask][:, joints]
+            parts = link_poses(robot, state, CONTACT_LINKS)
+            positions = [p + r.apply(mounts[j]) if j < 2 else p for j, (p, r) in enumerate(parts)]
+            outcome = measure_leg(edge, np.stack(positions, axis=1), force[mask], state[:, 2])
+            rows.append(
+                {
+                    "layout": int(clip.split("_")[1]),
+                    "rung": int(data["rung"][i]),
+                    "leg": leg,
+                    "height_m": float(edge[5]),
+                    "cleared": bool(stages[-1] > leg or data["success"][i]),
+                    "finished": bool(data["success"][i]),
+                    **outcome,
+                }
+            )
+    if not rows:
+        raise ValueError("No eligible climbs in these traces")
+    return rows
+
+
+if __name__ == "__main__":
+    from pxr import Usd
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("motions", type=Path)
+    parser.add_argument("robot", type=Path)
+    parser.add_argument("traces", type=Path, nargs="+")
+    args = parser.parse_args()
+    robot = Usd.Stage.Open(str(args.robot))
+    reports = {str(path): check_trace(path, args.motions, robot) for path in args.traces}
+    print(json.dumps(reports, indent=2, allow_nan=False))
