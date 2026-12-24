@@ -13,7 +13,8 @@ commands thereafter are closed-loop. This tests interventions, not deployable co
 Provide development courses 8200 to 8223 in the 18-task motion directory. Run
 unified_parkour.sh with PROBE_DYNAMICS=full, EXIT_ACTOR set to a frozen checkpoint
 and EXIT_DISTANCE=0.3 or 0.9. Use separate output roots per actor. Pass the resulting
-JSON files to this script for layout-balanced effects. Recorded states include only
+JSON files to this script for layout-balanced effects. Set EXIT_MATCH=descent to propose
+the approach to the middle of each drop, excluding stationary tails. Recorded states include only
 approaches reaching the edge and staying in the descent for the whole command window.
 Solver history is reset. The duplicate nominal branches measure outcome variability.
 """
@@ -45,9 +46,19 @@ def project_action(direction, terminal, actions):
     return direction - (jacobian.mT @ weights).reshape_as(direction)
 
 
-def descent_windows(tasks, eligible, reference):
-    """Find all short windows in the eligible descent tasks, without crossing a recording boundary."""
-    frames = [torch.arange(first, end - STEPS, device=tasks.device) for _, first, _, end in tasks[eligible].tolist()]
+def descent_windows(tasks, eligible, reference, height=None):
+    """Find complete windows in each descent, optionally ending at the first crossing of half the drop."""
+    frames = []
+    for _, first, _, end in tasks[eligible].tolist():
+        if end - first <= STEPS:
+            continue
+        if height is None:
+            frames.append(torch.arange(first, end - STEPS, device=tasks.device))
+            continue
+        middle = (height[first] + height[end - 1]) / 2
+        crossing = torch.where(height[first:end] <= middle)[0]
+        if len(crossing) and crossing[0] >= STEPS:
+            frames.append(first + crossing[:1] - STEPS)
     if not frames:
         raise ValueError("The exit experiment needs descent references")
     index = torch.cat(frames).unique()

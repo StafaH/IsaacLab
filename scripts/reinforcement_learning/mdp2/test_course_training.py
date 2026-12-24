@@ -805,6 +805,15 @@ def test_exit_scoring_keeps_interrupted_trials_for_success_and_weights_layouts_e
     assert score["continued"]["effect"] == 0
 
 
+def test_descent_match_ends_at_the_first_midpoint_and_skips_short_approaches():
+    tasks = torch.tensor([[0, 0, 11, 12], [1, 12, 23, 24]])
+    height = torch.tensor([1.5] * 8 + [1.0, 1.1, 0.9, 0.5] + [1.2] * 4 + [0.6] * 8)
+    sequence = torch.arange(24).view(24, 1)
+    frames, bank = descent_windows(tasks, torch.tensor([True, True]), sequence, height)
+    assert frames.tolist() == [2]
+    assert bank.flatten().tolist() == list(range(2, 9))
+
+
 def test_exit_projection_preserves_linearized_terminal_state_and_keeps_unrelated_actions():
     actions = torch.zeros(2, STEPS, JOINTS, requires_grad=True)
     terminal = actions[:, -1, :1] + actions[:, -1, 1:2]

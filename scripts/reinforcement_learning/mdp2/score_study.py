@@ -91,6 +91,8 @@ def training_settings(path: Path, seed: int):
         raise ValueError(f"Expected a training run, got a dynamics audit in {path}")
     if config.pop("exit_actor", None) is not None or config.pop("exit_distance", 0.9) != 0.9:
         raise ValueError(f"Unexpected continuation diagnostic during training in {path}")
+    if config.pop("exit_match", "pose") != "pose":
+        raise ValueError(f"Unexpected exit window selector during training in {path}")
     if config.pop("drop_probe", None) is not None or config.pop("drop_distance", None) is not None:
         raise ValueError(f"Unexpected drop probe during training in {path}")
     if config.pop("contact_regions", False):

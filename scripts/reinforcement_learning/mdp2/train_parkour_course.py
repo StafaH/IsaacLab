@@ -333,6 +333,9 @@ parser.add_argument("--motion_root", action="store_true", help="Match pelvis til
 parser.add_argument("--probe_dynamics", choices=["smoke", "full"], help="Run a paired dynamics audit instead of PPO")
 parser.add_argument("--exit_actor", help="Frozen course actor to audit after fitting the short-horizon dynamics model")
 parser.add_argument("--exit_distance", type=float, default=0.9, help="Target distance past the first box for the audit")
+parser.add_argument(
+    "--exit_match", choices=["pose", "descent"], default="pose", help="Descent window selection in the audit"
+)
 parser.add_argument("--style_lr", type=float, default=1.0e-4, help="Learning rate of the style discriminator")
 parser.add_argument(
     "--style_scene",
@@ -381,6 +384,8 @@ parser.add_argument(
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
+if args.exit_match != "pose" and not args.exit_actor:
+    parser.error("Descent window selection requires --exit_actor")
 if args.exit_actor and (not args.probe_dynamics or args.contact_grace or not 0.0 < args.exit_distance <= 0.9):
     parser.error("Exit audit requires a dynamics probe, no grace period and a distance in (0, 0.9]")
 if args.probe_dynamics and (not args.out or args.frozen or args.load or args.randomize or args.style_scene <= 0):
@@ -1276,7 +1281,8 @@ def audit_exits(model, state, tile, reference):
         raise ValueError(f"Exit probe needs a multiple of {copies} worlds, got {N}")
     chosen, used = exits.balanced_indices(valid, len(layouts), N // copies)
     nominal = controls[start[chosen, None] + torch.arange(STEPS, device=DEVICE), chosen[:, None]] + default_joint_pos
-    frames, candidates = exits.descent_windows(tasks, seen & descent, reference)
+    height = root_pose[:, 2] if args.exit_match == "descent" else None
+    frames, candidates = exits.descent_windows(tasks, seen & descent, reference, height)
     commands, future, match = exits.corrections(model, snapshots["state"][chosen], nominal, candidates)
     repeated = layout[chosen].repeat_interleave(copies)
     schedule(repeated, 1, torch.arange(N, device=DEVICE) % copies < len(exits.BRANCHES))

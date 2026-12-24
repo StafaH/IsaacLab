@@ -110,6 +110,10 @@ if [[ -n ${PROBE_DYNAMICS:-} ]]; then
         grace=0
         opts+=(--exit_actor "$EXIT_ACTOR" --exit_distance "${EXIT_DISTANCE:-0.9}")
         prefix+="_exit_${EXIT_DISTANCE:-0.9}"
+        if [[ -n ${EXIT_MATCH:-} ]]; then
+            opts+=(--exit_match "$EXIT_MATCH")
+            prefix+="_$EXIT_MATCH"
+        fi
     fi
 fi
 IFS=, read -ra routes <<< "$courses"
