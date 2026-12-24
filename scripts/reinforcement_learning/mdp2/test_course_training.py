@@ -44,6 +44,7 @@ from parkour_clips import Descent
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
 from score_identity import verify_goal_practice
 from score_landings import CURVE_CM, approach, contrasts, interpolated_stops
+from score_motion import approach_length, sequence_error, sequences
 from score_practice import curriculum, descent_starts
 from score_soles import finish_movement, penetration
 from score_study import (
@@ -726,6 +727,22 @@ def test_motion_matching_excludes_outside_frames_and_pairs_pose_with_its_own_vel
     support = MotionSupport(tasks, pose, velocity, horizon=0.1)
     actual = support.error(pose, velocity, torch.tensor([True, True, True, False]))
     torch.testing.assert_close(actual, torch.tensor([1.0, 0.0, 0.0, 0.0]))
+
+
+def test_motion_audit_compares_whole_intervals_and_separates_arrival_from_the_hold():
+    # These clips have the same set of poses. Playing one backwards must cost more than an exact match.
+    poses = np.deg2rad(np.arange(13)[:, None])
+    forward = sequences(poses)
+    backward = sequences(poses[::-1])
+    np.testing.assert_allclose(sequence_error(np.vstack((forward, backward)), forward), [0, np.sqrt(72)])
+    assert not len(sequences(poses[:-1]))
+
+    # The root passes the last target early on a different leg and later arrives tipped over.
+    frames = np.zeros((4, 37))
+    frames[:, 36] = [0, 1, 1, 1]
+    frames[1, 3] = 1
+    frames[3, 0] = 1
+    assert approach_length(frames, np.zeros((3, 3))) == 2
 
 
 def test_height_matching_counts_each_loss_once_and_forgets_the_previous_interval():
