@@ -22,6 +22,7 @@ Run with uv run python run_parkour_study.py ROOT followed by one of these comman
 
 Run train and dev for every index before reserve. Run test for every index before score.
 All simulations use solid boxes. The target-distance intervention changes training only.
+For the supplementary distance sweep, pass --clearance_curve to both test and score.
 """
 
 import argparse
@@ -30,6 +31,8 @@ import json
 import os
 import subprocess
 from pathlib import Path
+
+from score_landings import CURVE_CM, STANDARD_CM
 
 SCRIPTS = Path(__file__).resolve().parent
 LANDINGS = ("deficit", "deficit_practice", "deficit_goal")
@@ -101,7 +104,7 @@ def prepare(root: Path, reserved: bool):
         run("audit_courses.sh", root, "prepare", REPLICATION=split)
 
 
-def score(root: Path, reserved: bool):
+def score(root: Path, reserved: bool, *, clearance_curve=False):
     """Recheck allocation histories and paired course, timing and descent outcomes."""
     flags = ["--confirmation"] if reserved else []
     for group, methods in STUDIES.items():
@@ -122,6 +125,8 @@ def score(root: Path, reserved: bool):
     probes = root / "confirmation/drop" if reserved else root / "braking"
     if reserved:
         flags.append("--reserved_drops")
+    if clearance_curve:
+        flags.append("--clearance_curve")
     run("score_landings.py", fixed, varied, probes, "--seeds", *seeds("braking"), "--near", *flags)
 
 
@@ -157,7 +162,7 @@ def reserve(root: Path):
     prepare(root, True)
 
 
-def evaluate(root: Path, group: str, method: str, seed: int, reserved: bool):
+def evaluate(root: Path, group: str, method: str, seed: int, reserved: bool, *, clearance_curve=False):
     """Record a nominal and a displaced trajectory per combined layout, plus all-start outcomes."""
     tag = f"{method}_s{seed}"
     base = root / group / "scratch" / tag
@@ -187,7 +192,7 @@ def evaluate(root: Path, group: str, method: str, seed: int, reserved: bool):
         probes = root / "confirmation/drop" if reserved else root / "braking"
         target = probes / ("fixed" if group == "walklib" else "varied")
         target.mkdir(exist_ok=True, parents=True)
-        for cm in (90, 52, 11):
+        for cm in CURVE_CM if clearance_curve else STANDARD_CM:
             stem = target / f"{tag}.d{cm}"
             distance = {} if cm == 90 else {"DROP_DISTANCE": str(cm / 100)}
             run(
@@ -206,7 +211,10 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("command", choices=("list", "prepare", "train", "dev", "reserve", "test", "score"))
     parser.add_argument("index", type=int, nargs="?")
+    parser.add_argument("--clearance_curve", action="store_true")
     args = parser.parse_args()
+    if args.clearance_curve and args.command not in ("test", "score"):
+        parser.error("The supplementary distance sweep uses reserved layouts only")
     root = args.root.resolve()
     if args.command == "list":
         for i, job in enumerate(JOBS):
@@ -216,7 +224,7 @@ def main():
     elif args.command == "reserve":
         reserve(root)
     elif args.command == "score":
-        score(root, True)
+        score(root, True, clearance_curve=args.clearance_curve)
     else:
         if args.index not in range(len(JOBS)):
             parser.error(f"Specify an index between 0 and {len(JOBS) - 1}")
@@ -234,7 +242,7 @@ def main():
                 FINISH_CLOCK=str(int(group == "finish")),
             )
         else:
-            evaluate(root, group, method, seed, args.command == "test")
+            evaluate(root, group, method, seed, args.command == "test", clearance_curve=args.clearance_curve)
 
 
 if __name__ == "__main__":

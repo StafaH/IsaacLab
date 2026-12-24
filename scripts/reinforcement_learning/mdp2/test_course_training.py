@@ -41,7 +41,7 @@ from hybrid_ppo import HybridPPO
 from make_course_walks import walk_window
 from parkour_clips import Descent
 from score_courses import contact_regions, finish_speeds, mixed_losses, score_arrival_pair, score_drops
-from score_landings import approach, contrasts
+from score_landings import CURVE_CM, approach, contrasts, interpolated_stops
 from score_practice import curriculum, descent_starts
 from score_soles import finish_movement, penetration
 from score_study import (
@@ -109,6 +109,20 @@ def test_drop_approach_uses_rotated_far_face_and_counts_early_overshoot_only():
     assert approach(xy, box, 0.52, 0.3)[1]
     speed, crossed = approach(xy[:3], box, 0.52, 0.3)
     assert np.isnan(speed) and not crossed
+
+
+def test_interpolation_excludes_original_target_and_preserves_footprint_pairs():
+    rates = np.ones((3, 2, len(CURVE_CM), 2, 24, 3))
+    for cm in (37, 52, 67, 82):
+        rates[:, :, CURVE_CM.index(cm), 1, :, 2] = 0
+    rates[2, 0, CURVE_CM.index(37), 1, 23, 2] = 0.5
+    rates[1, 1, CURVE_CM.index(82), 1, 5, 2] = 1
+    expected = np.zeros((3, 2, 24))
+    expected[2, 0, 23] = 0.125
+    expected[1, 1, 5] = 0.25
+    np.testing.assert_array_equal(interpolated_stops(rates), expected)
+    with pytest.raises(ValueError, match="full distance"):
+        interpolated_stops(rates[:, :, :-1])
 
 
 def test_landing_contrasts_use_paired_differences_before_averaging():

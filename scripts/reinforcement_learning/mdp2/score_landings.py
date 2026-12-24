@@ -12,6 +12,7 @@ For each policy save REPLICATION=drops reports as METHOD_sSEED.d90.json (unmodif
 Pass --near to include .mixed_near.json reports on the same layouts at 52 cm.
 Pass --confirmation for only the reserved courses, including .mixed_near_test.json with --near.
 Add --reserved_drops to include REPLICATION=drops_test replays in a separate probe directory.
+Use --clearance_curve with the reserved drops to include 37, 67, 82 and 105 cm targets.
 For development, --motions points to paired_drops/motions for optional 52 cm trajectory diagnostics.
 """
 
@@ -26,6 +27,9 @@ from score_courses import score_drops
 from score_study import collect, crossed_interval
 
 METHODS = ["deficit", "deficit_practice", "deficit_goal"]
+STANDARD_CM = (90, 52, 11)
+INTERPOLATION_CM = (37, 52, 67, 82)
+CURVE_CM = (11, *INTERPOLATION_CM, 90, 105)
 
 
 def approach(xy: np.ndarray, box: dict, distance: float, radius: float):
@@ -98,14 +102,16 @@ def contrasts(before: np.ndarray, after: np.ndarray):
             yield f"interaction vs {method}", delta[0] - delta[i]
 
 
-def read_probes(folder: Path, training: Path, seeds: list[int], settings: dict, *, confirmation=False):
+def read_probes(
+    folder: Path, training: Path, seeds: list[int], settings: dict, *, confirmation=False, targets=STANDARD_CM
+):
     """Keep both starts and all distances for each policy. Validate the loaded checkpoint paths."""
     cells = []
     for method in METHODS:
         for seed in seeds:
             tag = f"{method}_s{seed}"
             distances = []
-            for cm in (90, 52, 11):
+            for cm in targets:
                 path = folder / f"{tag}.d{cm}.json"
                 with contextlib.redirect_stdout(io.StringIO()):
                     config, rates = score_drops(path, confirmation=confirmation)
@@ -125,7 +131,16 @@ def read_probes(folder: Path, training: Path, seeds: list[int], settings: dict, 
                     raise ValueError(f"Drop test settings differ for {path}")
                 distances.append(rates)
             cells.append(np.stack(distances))
-    return np.stack(cells).reshape(len(METHODS), len(seeds), 3, 2, 24, 3)
+    return np.stack(cells).reshape(len(METHODS), len(seeds), len(targets), 2, 24, 3)
+
+
+def interpolated_stops(rates: np.ndarray):
+    """Average four unseen distances within each method, training seed and footprint before resampling."""
+    if rates.ndim != 6 or rates.shape[2:] != (len(CURVE_CM), 2, 24, 3):
+        raise ValueError("Expected the full distance sweep at both drop heights and both starts")
+    indices = [CURVE_CM.index(cm) for cm in INTERPOLATION_CM]
+    # Height index 1 is the 58 cm drop. Outcome index 2 is completion from the standing start.
+    return np.take(rates[:, :, :, 1, :, 2], indices, axis=2).mean(axis=2)
 
 
 def report(label, before, after):
@@ -139,7 +154,15 @@ def report(label, before, after):
 
 
 def compare(
-    fixed: Path, varied: Path, probes: Path, seeds: list[int], *, confirmation: bool, near: bool, reserved_drops=False
+    fixed: Path,
+    varied: Path,
+    probes: Path,
+    seeds: list[int],
+    *,
+    confirmation: bool,
+    near: bool,
+    reserved_drops=False,
+    clearance_curve=False,
 ):
     original, base = collect(fixed, METHODS, seeds, confirmation, near=near)
     changed, new = collect(varied, METHODS, seeds, confirmation, near=near)
@@ -154,9 +177,13 @@ def compare(
     print(f"Seeds {seeds}. Differences in percentage points with crossed seed and layout resampling.")
     if not confirmation or reserved_drops:
         settings = {}
-        a = read_probes(probes / "fixed", fixed, seeds, settings, confirmation=confirmation)
-        b = read_probes(probes / "varied", varied, seeds, settings, confirmation=confirmation)
-        for d, cm in ((1, 52), (0, 90), (2, 11)):
+        targets = CURVE_CM if clearance_curve else STANDARD_CM
+        a = read_probes(probes / "fixed", fixed, seeds, settings, confirmation=confirmation, targets=targets)
+        b = read_probes(probes / "varied", varied, seeds, settings, confirmation=confirmation, targets=targets)
+        if clearance_curve:
+            report("58 cm drop, top start, mean over 37/52/67/82 cm", interpolated_stops(a), interpolated_stops(b))
+        for cm in CURVE_CM if clearance_curve else (52, 90, 11):
+            d = targets.index(cm)
             for h, height in ((1, 58), (0, 45)):
                 for j, start in ((2, "top"), (1, "floor")):
                     label = f"{height} cm drop with target {cm} cm beyond the edge, {start} start"
@@ -181,11 +208,14 @@ if __name__ == "__main__":
     parser.add_argument("--confirmation", action="store_true")
     parser.add_argument("--motions", type=Path)
     parser.add_argument("--reserved_drops", action="store_true")
+    parser.add_argument("--clearance_curve", action="store_true")
     args = parser.parse_args()
     if args.motions and args.confirmation:
         parser.error("Drop traces are development diagnostics only")
     if args.reserved_drops and not args.confirmation:
         parser.error("Use --confirmation to evaluate the reserved drops")
+    if args.clearance_curve and not args.reserved_drops:
+        parser.error("The distance sweep requires --reserved_drops")
     compare(
         args.fixed,
         args.varied,
@@ -194,6 +224,7 @@ if __name__ == "__main__":
         confirmation=args.confirmation,
         near=args.near,
         reserved_drops=args.reserved_drops,
+        clearance_curve=args.clearance_curve,
     )
     if args.motions:
         report_approach(args.probes, args.motions, args.seeds)
