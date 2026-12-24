@@ -146,7 +146,7 @@ def test_practice_starts_exclude_full_courses_tracking_evaluation_and_incompatib
     from course_starts import PracticeStarts
 
     # Two compatible source clips, only the second has tracking probability.
-    clips = [(0, 21, 35, 0, 0, 0.55, 0, 0.55), (1, 70, 75, 0, 0, 0.55, 0, 0.55)]
+    clips = [(0, 21, 35, 0, 0, 0.55, 0, 0.55, 36), (1, 70, 75, 0, 0, 0.55, 0, 0.55, 72)]
     geometry = torch.tensor([[0.0, 0, 0.6, 1, 0, 0.52], [0.0, 0, 1.0, 1, 0, 0.65]])
     output = torch.zeros(300, 5)
     starts = PracticeStarts(output, clips, geometry, count=256, full=64, seed=41)
@@ -160,7 +160,23 @@ def test_practice_starts_exclude_full_courses_tracking_evaluation_and_incompatib
     # Only an actual simulator reset consumes the proposal.
     starts.start(torch.arange(256) == selected[0])
     assert starts.running.sum() == 1
-    assert starts.log()["resets"] == [0, 1]
+    log = starts.log()
+    assert log["resets"] == [0, 1]
+    assert log["lift_resets"] == [0, int(output[selected[0], 0] >= 73)]
+    assert starts.log()["lift_resets"] == [0, 0]
+
+
+def test_lift_practice_ends_before_either_ankle_reaches_the_upper_surface():
+    from course_starts import before_upper_foot
+
+    edge = (3, 1, 0.6, np.pi / 2, 0.5)
+    ankles = np.tile([3.0, 0.7, 0.1], (10, 2, 1))
+    ankles[3:, 0, 2] = 0.7
+    ankles[5:, 1, 1] = 1.1
+    ankles[7:, 1, 2] = 0.7
+    assert before_upper_foot(ankles, edge, 2) == 7
+    with pytest.raises(ValueError, match="reach followed"):
+        before_upper_foot(ankles, edge, 8)
 
 
 def test_streamed_load_history_matches_independent_windows_across_legs_and_after_reset():

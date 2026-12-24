@@ -286,6 +286,7 @@ parser.add_argument(
 parser.add_argument(
     "--match_approach", action="store_true", help="Match the reach and loaded push to an edge-relative motion sequence"
 )
+parser.add_argument("--lift_starts", action="store_true", help="Include in-progress lifts in short climb practice")
 parser.add_argument(
     "--ee_lost", type=float, default=0.0, help="Hand or foot height error that ends a tracking episode [m] (0: none)"
 )
@@ -599,8 +600,8 @@ if args.video:
 if args.probe_dynamics:
     reset = cfg.task.events["start_episode"]
     cfg.task.events["start_episode"] = replace(reset, params={**reset.params, "noise": 0.0})
-if args.match_approach and not (args.support_starts and args.require_support):
-    parser.error("--match_approach needs aligned practice and required support")
+if (args.match_approach or args.lift_starts) and not (args.support_starts and args.require_support):
+    parser.error("Matching and lift resets need aligned practice and required support")
 if args.support_starts:
     if not args.support_climbs or not args.practice_rule or args.frozen:
         parser.error("--support_starts requires paired hand-support training")
@@ -1083,7 +1084,7 @@ if args.support_climbs:
     ledge_table = course_ledges(MOTIONS_DIR, names, tasks, stride, root_pose)
 if args.support_starts:
     examples, paths = course_starts.library(
-        MOTIONS_DIR, ROBOT_USD, names, tasks.tolist(), seen.tolist(), match=args.match_approach
+        MOTIONS_DIR, ROBOT_USD, names, tasks.tolist(), seen.tolist(), match=args.match_approach, lift=args.lift_starts
     )
     placement = arrays[mdp2.term_state("events.approach", "placement")].torch
     approaches = course_starts.PracticeStarts(placement, examples, ledge_table, T, full_count, args.seed)

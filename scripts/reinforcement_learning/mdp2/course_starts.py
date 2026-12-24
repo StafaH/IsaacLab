@@ -107,7 +107,18 @@ def reach_and_push(close, height):
     return np.concatenate((reach, push))
 
 
-def library(folder, robot_path, names, tasks, seen, *, match=False):
+def before_upper_foot(ankles, edge, first):
+    """End the assisted reset window before a foot can already be on the destination."""
+    x, y, z, yaw, _ = edge
+    forward = (ankles[..., 0] - x) * np.cos(yaw) + (ankles[..., 1] - y) * np.sin(yaw)
+    near = (forward > -0.14) & (np.abs(ankles[..., 2] - z) < 0.16)
+    frames = np.flatnonzero(near.any(1))
+    if not len(frames) or frames[0] <= first:
+        raise ValueError("Expected a reach followed by upper foot placement")
+    return int(frames[0])
+
+
+def library(folder, robot_path, names, tasks, seen, *, match=False, lift=False):
     """Find ascending windows from training references only. Never infer loads from a recording."""
     from pxr import Usd, UsdGeom
 
@@ -133,12 +144,16 @@ def library(folder, robot_path, names, tasks, seen, *, match=False):
         floor = max((b["centre"][2] + b["size"][2] / 2 for b in boxes if min(b["size"][:2]) >= 3), default=0.0)
         _, start, goal, _ = tasks[i]
         rows = np.loadtxt(f"{stem}.csv", delimiter=",")[: goal - start]
-        links = link_poses(robot, rows, CONTACT_LINKS[:2])
-        pads = np.stack([p + r.apply(m) for (p, r), m in zip(links, mounts, strict=True)], axis=1)
+        links = link_poses(robot, rows, CONTACT_LINKS if lift else CONTACT_LINKS[:2])
+        pads = np.stack([p + r.apply(m) for (p, r), m in zip(links[:2], mounts, strict=True)], axis=1)
         candidate = approach(obstacles[0], floor, pads)
         if candidate:
             first, edge = candidate
-            candidates.append((i, start + max(0, first - APPROACH_FRAMES), start + first - 1, *edge))
+            end = first - 1
+            if lift:
+                ankles = np.stack([p for p, _ in links[2:]], axis=1)
+                end = before_upper_foot(ankles, edge, first)
+            candidates.append((i, start + max(0, first - APPROACH_FRAMES), start + end, *edge, start + first))
             if match:
                 if layout["fps"] != 30:
                     raise ValueError(f"Expected a 30 Hz recording for {name}")
@@ -179,6 +194,7 @@ class PracticeStarts:
         self.rng = torch.Generator(device=ledges.device).manual_seed(seed + 4607)
         self.running = torch.zeros(count, device=ledges.device, dtype=torch.bool)
         self.totals = ledges.new_zeros(len(library))
+        self.lift = torch.zeros_like(self.totals)
         self.selected = torch.zeros_like(self.running, dtype=torch.long)
 
     def draw(self, destination, course, weights):
@@ -193,14 +209,21 @@ class PracticeStarts:
         source = self.library[selected]
         frame = source[:, 1] + (u[:, 1] * (source[:, 2] - source[:, 1])).floor()
         self.output[:, 0] = torch.where(active, frame + 1, 0.0)
-        self.output[:, 1:] = align(source[:, 3:], edge)
+        self.output[:, 1:] = align(source[:, 3:8], edge)
         self.selected.copy_(selected)
 
     def start(self, reset):
         self.running.copy_(torch.where(reset, self.output[:, 0] > 0, self.running))
         self.totals.index_add_(0, self.selected, (self.running & reset).float())
+        lift = self.output[:, 0] - 1 >= self.library[self.selected, 8]
+        self.lift.index_add_(0, self.selected, (self.running & reset & lift).float())
 
     def log(self):
-        result = {"tasks": self.library[:, 0].long().tolist(), "resets": self.totals.long().tolist()}
+        result = {
+            "tasks": self.library[:, 0].long().tolist(),
+            "resets": self.totals.long().tolist(),
+            "lift_resets": self.lift.long().tolist(),
+        }
         self.totals.zero_()
+        self.lift.zero_()
         return result
