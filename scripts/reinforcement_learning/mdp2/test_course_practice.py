@@ -9,8 +9,12 @@ import numpy as np
 import pytest
 import torch
 from course_practice import (
+    COMMAND_RMS,
     MotionUpdates,
     PairedPractice,
+    correction,
+    feedback_targets,
+    filtered_change,
     filtered_features,
     head_directions,
     normalize_directions,
@@ -67,6 +71,42 @@ def test_virtual_head_matches_backpropagation_through_the_command_filter():
     normalized = normalize_directions(updates, hidden[:, 0])
     response = normalized[:, 0, :1] * hidden[:, 0, 0] + normalized[:, 0, 1:]
     torch.testing.assert_close(response.square().mean(1).sqrt(), torch.tensor([0.025, 0.025, 0.0]))
+
+
+def test_action_correction_is_bounded_and_matches_autograd_with_and_without_filter_history():
+    raw = torch.zeros(3, STEPS, JOINTS, requires_grad=True)
+    gradient = torch.randn_like(raw)
+    gradient[2] = 0
+    fresh = torch.tensor([True, False, True])
+    filtered = filtered_change(raw, fresh, 0.35)
+    (exact,) = torch.autograd.grad((filtered * gradient).sum(), raw)
+    update = correction(gradient, fresh, 0.35)
+    norm = exact.square().mean((1, 2), keepdim=True).sqrt().clamp_min(1e-12)
+    torch.testing.assert_close(update, -COMMAND_RMS * exact / norm)
+    assert not update[2].any()
+
+
+def test_action_feedback_requires_a_usable_window_reliable_motion_and_estimated_improvement():
+    # The alternative predicts the command itself. Only its change may be added to
+    # the physical trajectory. Absolute predictions have a systematic bias here.
+    def model(initial, commands):
+        return commands
+
+    states = torch.ones(4, STEPS + 1, 1)
+    states[:, 0] = 0
+    commands = torch.full((4, STEPS, 1), 0.8)
+    commands[1] = -1.0
+    target = states[:, 1:] + 0.2
+    target[2] = 0.95
+    valid = torch.tensor([True, True, True, False])
+    delta, accepted, stats = feedback_targets(
+        model, states, commands, commands, target, commands - target, valid, torch.ones_like(valid), 1.0
+    )
+    assert accepted.tolist() == [True, False, False, False]
+    torch.testing.assert_close(delta[0], torch.full_like(delta[0], COMMAND_RMS))
+    assert not delta[1:].any()
+    assert stats[:3].tolist() == [3, 2, 1]
+    assert stats[3].item() == pytest.approx(0.2**2 - (0.2 - COMMAND_RMS) ** 2)
 
 
 def test_reset_crossings_cannot_contribute_to_clip_updates_or_reference_sequences():

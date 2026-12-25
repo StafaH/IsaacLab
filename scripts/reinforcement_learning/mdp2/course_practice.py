@@ -6,8 +6,8 @@
 """Test a motion's proposed policy update in paired training worlds before allocating more tracking resets.
 
 The predictor and the proposed last-layer updates use only the current run. Temporary
-updates act only in physical trials. PPO learns from its ordinary training worlds.
-At deployment the actor needs only the additional route command.
+updates act only in physical trials. Optional action feedback uses tracking windows
+in the training batch. At deployment the actor needs only the additional route command.
 """
 
 import torch
@@ -17,6 +17,7 @@ from torch.nn import functional as F
 
 COPIES = 6  # Two exits, each with one intervention and two controls.
 BLOCK = 25  # 250 control steps, including a common reset at the end.
+COMMAND_RMS = 0.025  # radians
 
 
 def route_preview(poses, episode, stage):
@@ -34,13 +35,52 @@ def route_preview(poses, episode, stage):
     return torch.stack((c * dx + s * dy, c * dy - s * dx, dz), dim=1)
 
 
-def filtered_features(features, fresh, ema):
-    """Jacobian of filtered commands with respect to an affine update, including the bias."""
-    features = F.pad(features, (0, 1), value=1.0)
+def filtered_change(features, fresh, ema):
+    """Effect on commands of a change to raw outputs, holding earlier control history fixed."""
     history = [features[:, 0] * torch.where(fresh[:, None], 1.0, ema)]
     for current in features[:, 1:].unbind(1):
         history.append(torch.lerp(history[-1], current, ema))
     return torch.stack(history, dim=1)
+
+
+def filtered_features(features, fresh, ema):
+    """Jacobian of filtered commands with respect to an affine update, including the bias."""
+    return filtered_change(F.pad(features, (0, 1), value=1.0), fresh, ema)
+
+
+def correction(gradient, fresh, ema):
+    """Backpropagate a command gradient through the low-pass filter and bound the raw position change."""
+    carry = torch.zeros_like(gradient[:, 0])
+    reverse = []
+    for current in reversed(gradient.unbind(1)):
+        carry = current + (1 - ema) * carry
+        reverse.append(carry * ema)
+    reverse[-1] = torch.where(fresh[:, None], carry, reverse[-1])
+    direction = torch.stack(reverse[::-1], dim=1)
+    rms = direction.square().mean((1, 2), keepdim=True).sqrt()
+    return -COMMAND_RMS * direction / rms.clamp_min(1e-12)
+
+
+@torch.no_grad()
+def feedback_targets(model, states, commands, prediction, reference, gradient, valid, fresh, ema):
+    """Gate a local action correction using the physical trajectory before training the predictor on it.
+
+    Require predictive value over repeating the initial state. Estimate only the effect of
+    changing the controls with the model. Anchor the baseline motion to simulator observations.
+    This is a local prediction, not a measured outcome of executing the alternative actions.
+    """
+    step = correction(gradient, fresh, ema)
+    alternative = model(states[:, 0], commands + filtered_change(step, fresh, ema))
+    observed = states[:, 1:]
+    persistence = (observed - states[:, :1]).square().mean((1, 2))
+    error = (observed - prediction).square().mean((1, 2))
+    reliable = valid & (error < persistence)
+    residual = observed - reference
+    change = alternative - prediction
+    reduction = (residual.square() - (residual + change).square()).mean((1, 2))
+    accepted = reliable & (reduction > 0) & torch.isfinite(reduction)
+    stats = torch.stack((valid.sum(), reliable.sum(), accepted.sum(), torch.where(accepted, reduction, 0.0).sum()))
+    return torch.where(accepted[:, None, None], step, 0.0), accepted, stats
 
 
 def head_directions(derivative, features, sources, eligible):
@@ -50,7 +90,7 @@ def head_directions(derivative, features, sources, eligible):
     return -(gradients.flatten(1, 2).mT @ features.flatten(0, 1))
 
 
-def normalize_directions(directions, features, magnitude=0.025):
+def normalize_directions(directions, features, magnitude=COMMAND_RMS):
     """Give each virtual update the same RMS command budget in radians over sampled course states."""
     design = F.pad(features, (0, 1), value=1.0)
     response = design @ directions.mT
@@ -65,7 +105,9 @@ class MotionUpdates:
     features recorded before acting and hold pre-window filter history fixed.
     """
 
-    def __init__(self, learner, reference, eligible, count, ema):
+    def __init__(self, learner, reference, eligible, count, ema, feedback_scale=None):
+        self.feedback_scale = feedback_scale
+        self.feedback_stats = reference.new_zeros(4)
         self.reference = reference
         self.eligible = eligible
         self.count = count
@@ -92,6 +134,10 @@ class MotionUpdates:
 
     def fit(self, learner):
         """Use predictions made before fitting this batch. Never differentiate through a reset."""
+        if self.feedback_scale is not None:
+            # These buffers also cover course rows and steps outside the prediction horizon.
+            learner.buffer["targets"].zero_()
+            learner.buffer["target_weights"].zero_()
         valid = ~learner.buffer["done"][:STEPS].bool().any(0)
         valid &= torch.isfinite(self.states).all((1, 2)) & torch.isfinite(self.control).all((1, 2))
         if self.model is None:
@@ -114,6 +160,23 @@ class MotionUpdates:
         hidden = learner.head_inputs[:STEPS, tracked].transpose(0, 1)
         features = filtered_features(hidden, self.fresh, self.ema)
         self.direction.add_(head_directions(grad[tracked], features, self.source, self.eligible))
+        if self.feedback_scale is not None:
+            step, accepted, stats = feedback_targets(
+                self.model,
+                states[tracked],
+                command[tracked],
+                predicted[tracked],
+                reference,
+                grad[tracked],
+                use,
+                self.fresh,
+                self.ema,
+            )
+            self.feedback_stats += stats
+            # A correction to a Gaussian policy shifts its mean. Never imitate its sampled exploration noise.
+            means = learner.buffer["means"][:STEPS, tracked]
+            learner.buffer["targets"][:STEPS, tracked].copy_(means + step.transpose(0, 1) / self.feedback_scale)
+            learner.buffer["target_weights"][:STEPS, tracked].copy_(accepted[None])
 
         loss = ((predicted - states[:, 1:]) / self.model.scale).square().mean((1, 2))
         objective = (loss * valid).sum() / valid.sum().clamp_min(1)
@@ -331,6 +394,8 @@ class PairedPractice:
             "priority": priorities(self.effects, self.counts).tolist(),
             "model": self.updates.stats.tolist(),
             "model_fields": ["loss_sum", "fit_windows", "tracking_windows", "updates"],
+            "feedback": self.updates.feedback_stats.tolist(),
+            "feedback_fields": ["windows", "beats_persistence", "accepted", "predicted_reduction_sum"],
         }
 
     def allocate(self, weights, rule):
@@ -342,4 +407,5 @@ class PairedPractice:
         self.counts.zero_()
         self.summary.zero_()
         self.updates.stats.zero_()
+        self.updates.feedback_stats.zero_()
         self.batches = 0

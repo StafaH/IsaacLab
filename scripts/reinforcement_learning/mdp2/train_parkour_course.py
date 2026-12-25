@@ -371,6 +371,9 @@ parser.add_argument(
     "--motion_envelope", action="store_true", help="Charge the worst posture deviation beyond the training clip ranges"
 )
 parser.add_argument("--route_preview", action="store_true", help="Show the actor the leg after its current target")
+parser.add_argument(
+    "--motion_feedback", action="store_true", help="Guide PPO tracking means with bounded model-based corrections"
+)
 parser.add_argument("--stop_practice", action="store_true", help="End half of short course practice at the next goal")
 parser.add_argument(
     "--practice_rule",
@@ -436,6 +439,8 @@ if args.route_preview and (args.actor != "full" or args.tracker or args.distill 
     parser.error("Route preview uses the full actor without reference inputs or a teacher")
 if args.stop_practice and not args.full_courses:
     parser.error("Stop practice needs separate full and practice worlds")
+if args.motion_feedback and (not args.practice_rule or args.distill or args.tracker or args.action_scale <= 0):
+    parser.error("Motion feedback requires paired practice with a positive action scale and no external targets")
 if args.practice_rule and (
     not args.full_courses
     or not args.course_offsets
@@ -1253,7 +1258,7 @@ for a in range(A):
         critic_dim=obs["critic"].shape[1],
         kinds=meta["kind"][train[a]],
         kind_norm=args.kind_norm,
-        imitation=args.teacher is not None or args.distill is not None,
+        imitation=args.teacher is not None or args.distill is not None or args.motion_feedback,
     )
     ppo.gamma = gamma[train[a]]
     ppo.imitation_coef.fill_(args.imitation)
@@ -1599,7 +1604,9 @@ if args.practice_rule:
     families = torch.where(walking, 0, torch.where(descent, -1, 1))
     q, v = [arrays[mdp2.term_state(START, key)].torch for key in ("clip_joint_pos", "clip_joint_vel")]
     reference = torch.cat((q[:, moved], motion.horizon * v[:, moved], pelvis), dim=1)
-    updates = practice.MotionUpdates(learners[0], reference, eligible, T // 4, args.ema)
+    updates = practice.MotionUpdates(
+        learners[0], reference, eligible, T // 4, args.ema, feedback_scale=SCALE if args.motion_feedback else None
+    )
     paired = practice.PairedPractice(
         paired_rows, args.seed, updates, tasks, stride, root_pose, families[eligible], SCALE
     )
