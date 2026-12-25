@@ -45,6 +45,7 @@ from course_outcomes import (
     set_drop_targets,
     stillness,
 )
+from course_relay import LedgeRelay
 from course_support import (
     CONTACT_LINKS,
     ApproachMatch,
@@ -442,6 +443,11 @@ parser.add_argument(
     "--lead_in", type=float, default=0.0, help="Signed approach offset along the reverse goal heading [m]"
 )
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
+parser.add_argument("--ledge_actor", help="Frozen single-obstacle policy for a privileged two-controller audit")
+parser.add_argument("--ledge_command", choices=("course", "forward", "turn"), default="course")
+parser.add_argument("--ledge_brake", action="store_true", help="Request a slower entry before a tall climb")
+parser.add_argument("--ledge_stand", action="store_true", help="Keep the climber until six upright frames")
+parser.add_argument("--ledge_mask", action="store_true", help="Diagnostic only. Hide terrain beyond the source depth")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
 args = parser.parse_args()
 if args.route_preview and (args.actor != "full" or args.tracker or args.distill or args.teacher or args.probe_dynamics):
@@ -564,6 +570,13 @@ if args.full_courses and (
     or not 0 <= args.share < 0.75
 ):
     parser.error("Full runs require fixed roles, no course expert, and tracking share below 0.75")
+if args.ledge_actor:
+    if not (args.frozen and args.load and args.support_audit and args.route_preview and args.root_height == "world"):
+        parser.error("Ledge relay requires a frozen world-height route policy with support auditing")
+    if args.climber or args.finisher or args.lead_in or args.drop_probe or args.schedule == "credit":
+        parser.error("Use the ledge relay without other controller switches or probes")
+elif args.ledge_brake or args.ledge_stand or args.ledge_mask or args.ledge_command != "course":
+    parser.error("Ledge command interventions require --ledge_actor")
 if args.finisher and args.climber:
     parser.error("Select one handoff mode")
 if (args.climber or args.finisher) and (
@@ -1885,6 +1898,26 @@ if args.lead_in:
     approach = WAYPOINTS[eval_task] == 4
 
 
+relay = None
+if args.ledge_actor:
+    state = torch.load(args.ledge_actor, map_location=DEVICE, weights_only=True)
+    inputs = state["obs.mean"].numel()
+    if inputs != obs["policy"].shape[1] - 3:
+        parser.error("The ledge actor must take the full goal observation without route preview")
+    hidden = [v.shape[0] for key, v in state.items() if key.startswith("actor.") and v.ndim == 2][:-1]
+    ledge_actor = Agent(inputs, ACTIONS, hidden, args.init_std, state["critic_obs.mean"].numel()).to(DEVICE)
+    ledge_actor.load_state_dict(state)
+    ledge_actor.eval()
+    relay = LedgeRelay(
+        E,
+        DEVICE,
+        {item.name: item.columns for item in env.mdp.spec().observations["policy"]},
+        command=args.ledge_command,
+        brake=args.ledge_brake,
+        stand=args.ledge_stand,
+        mask=args.ledge_mask,
+    )
+
 climber = None
 if args.finisher:
     balance_mix = zeros(N)
@@ -1898,6 +1931,21 @@ if args.climber or args.finisher:
 def evaluation_actions(learner, policy_obs, rows):
     """Hand off at the entry waypoint, retaining pose, velocity, action history and the original deadline."""
     action = learner.policy(policy_obs[rows])
+    if relay is not None:
+        frame = torch.minimum(episode[rows, 0] + episode[rows, 11] * (stage[rows] + 1), episode[rows, 2])
+        edge = audit_table[frame.long()]
+        edge[:, :3] += audit_origin
+        use, climb, slow, walk = relay.inputs(
+            policy_obs[rows],
+            robot.data.root_link_pose_w.torch[rows],
+            robot.data.root_link_vel_w.torch[rows],
+            frame,
+            edge,
+            fresh[rows, 0],
+        )
+        if args.ledge_brake:
+            action = torch.where(slow[:, None], learner.policy(walk), action)
+        return torch.where(use[:, None], ledge_actor.actor(ledge_actor.obs(climb)), action)
     if climber is None:
         return action
     remaining = episode[rows, 2] - episode[rows, 0]

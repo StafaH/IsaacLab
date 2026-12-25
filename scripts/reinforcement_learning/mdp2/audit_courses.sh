@@ -124,6 +124,12 @@ if [[ ${SUPPORT_AUDIT:-0} == 1 ]]; then audit+=(--support_audit); fi
 if [[ ${CONTACT_REGIONS:-0} == 1 ]]; then audit+=(--contact_regions); fi
 if [[ ${SOLID_BOXES:-0} == 1 ]]; then audit+=(--solid_boxes); fi
 if [[ ${ROUTE_PREVIEW:-0} == 1 ]]; then audit+=(--route_preview); fi
+if [[ -n ${LEDGE_ACTOR:-} ]]; then
+    audit+=(--ledge_actor "$LEDGE_ACTOR" --ledge_command "${LEDGE_COMMAND:-course}")
+    if [[ ${LEDGE_BRAKE:-0} == 1 ]]; then audit+=(--ledge_brake); fi
+    if [[ ${LEDGE_STAND:-0} == 1 ]]; then audit+=(--ledge_stand); fi
+    if [[ ${LEDGE_MASK:-0} == 1 ]]; then audit+=(--ledge_mask); fi
+fi
 uv run --no-sync python "$scripts/train_parkour_course.py" \
     --gains stiff --residual_rad 0.5 --ema 0.5 --damping 0.1 --hidden 512 256 128 --actor full --root_height world \
     --unsafe 1 --unsafe_limit 300 --unsafe_after 0 --hard 1 --impact_limit 1500 --contact_grace 10 \

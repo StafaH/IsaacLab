@@ -9,6 +9,7 @@
 import numpy as np
 import pytest
 import torch
+from course_relay import LedgeRelay
 from course_support import (
     APPROACH_FRAMES,
     ApproachMatch,
@@ -499,3 +500,48 @@ def test_required_support_terminates_foot_first_and_skipped_legs_without_leaking
     assert missed.tolist() == [0, 1, 0, 1, 0]
     state.step(frame, torch.zeros(5, 3), links, force, ~torch.zeros_like(reset), advance)
     assert not missed.any()
+
+
+def test_ledge_relay_retains_the_previous_command_during_stand_and_clears_on_reset():
+    relay = LedgeRelay(
+        2, "cpu", {"root_height": slice(0, 1), "goal": slice(1, 6)}, command="turn", brake=True, stand=True, mask=False
+    )
+    obs = torch.ones(2, 9)
+    root = torch.zeros(2, 7)
+    root[:, 2] = 0.84
+    root[:, 5:7] = np.sqrt(0.5)
+    edge = torch.tensor([[0.0, 1.0, 0.59, 0.0, 1.0, 0.52]]).repeat(2, 1)
+    vel = torch.tensor([[0.0, 1.0, 0.0], [0.0, 0.2, 0.0]])
+    frame = torch.ones(2)
+    fresh = torch.zeros(2, dtype=torch.bool)
+    active, climb, brake, walk = relay.inputs(obs, root, vel, frame, edge, fresh)
+    assert active.tolist() == [False, True] and brake.all()
+    assert climb.shape == (2, 6)
+    torch.testing.assert_close(climb[0], torch.tensor([0.82932584, 1.3, 0.0, 0.54, 0.0, 1.0]), atol=1e-6, rtol=0)
+    assert not walk[:, -3:].any() and walk[0, 1] < 0
+    # Latch both, cross the waypoint, then reset just the first world.
+    active, *_ = relay.inputs(obs, root, vel * 0, frame, edge, fresh)
+    assert active.all()
+    lower = edge.clone()
+    lower[:, 5] = -0.52
+    root[:, 2] = 1.37
+    for step in range(6):
+        fresh[0] = step == 0
+        active, *_ = relay.inputs(obs, root, vel, frame + 1, lower, fresh)
+        assert active.tolist() == [False, step < 5]
+    assert (obs == 1).all()
+
+
+def test_ledge_mask_only_changes_the_climber_scan_behind_the_source_depth():
+    columns = {"root_height": slice(0, 1), "goal": slice(1, 6), "height_scan": slice(6, 279)}
+    relay = LedgeRelay(1, "cpu", columns, command="course", brake=False, stand=False, mask=True)
+    root = torch.tensor([[0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 1.0]])
+    edge = torch.tensor([[0.0, 0.0, 0.59, 1.0, 0.0, 0.52]])
+    obs = torch.full((1, 282), -0.52)
+    active, climb, brake, walk = relay.inputs(obs, root, root[:, :3], torch.ones(1), edge, torch.tensor([True]))
+    assert active.item() and not brake.item()
+    scan = climb[0, 6:].view(13, 21)
+    assert (scan[:, :18] == -0.52).all()
+    torch.testing.assert_close(scan[:, 18:], torch.zeros(13, 3), atol=1e-6, rtol=0)
+    assert (climb[0, 1:6] == -0.52).all()
+    assert (walk == -0.52).all()
