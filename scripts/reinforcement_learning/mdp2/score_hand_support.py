@@ -244,15 +244,19 @@ def source_clips(path, motions, usd):
     return rows
 
 
-def foot_transfer(joints, first_foot, bank, names, limits=None):
+def foot_transfer(joints, first_foot, bank, names, limits=None, *, leg_start=0):
     """Compare 0.8 seconds either side of upper-foot load, regardless of hand use.
 
+    Use episode coordinates, including frames from adjacent legs of the same attempt.
     Return missing for incomplete windows. All joints share the nearest reference
     sequence so a mismatched arm or leg cannot be matched to another phase.
     """
-    if first_foot is None or first_foot < 24 or first_foot + 24 >= len(joints):
+    if first_foot is None:
         return None
-    section = joints[first_foot - 24 : first_foot + 25]
+    center = leg_start + first_foot
+    if center < 24 or center + 24 >= len(joints):
+        return None
+    section = joints[center - 24 : center + 25]
     windows = sequences(section)
     distance = np.sum(bank**2, axis=1) - 2 * windows @ bank.T
     nearest = bank[distance.argmin(axis=1)]
@@ -309,7 +313,10 @@ def check_trace(path, motions, robot, bank=None):
             positions = [p + r.apply(mounts[j]) if j < 2 else p for j, (p, r) in enumerate(parts)]
             outcome = measure_leg(edge, np.stack(positions, axis=1), force[mask], state[:, 2])
             if bank is not None:
-                outcome["foot_transfer"] = foot_transfer(state[:, 7:], outcome["first_foot"], bank, CSV_JOINTS, limits)
+                # A fast unsupported step can advance the waypoint within 0.8 seconds of foot load.
+                outcome["foot_transfer"] = foot_transfer(
+                    sample[:, joints[7:]], outcome["first_foot"], bank, CSV_JOINTS, limits, leg_start=mask.argmax()
+                )
             rows.append(
                 {
                     "world": i,

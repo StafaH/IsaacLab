@@ -36,6 +36,8 @@ def test_foot_transfer_keeps_one_pose_match_across_joints_and_requires_a_full_wi
     assert transfer["worst_joint"] == "knee"
     assert transfer["mean_rms_deg"] == pytest.approx(np.rad2deg(0.2 / np.sqrt(2)))
     assert transfer["max_excess_deg"] == pytest.approx(np.rad2deg(0.1))
+    # A short leg starting 20 frames into the episode has enough motion on either side of frame four.
+    assert foot_transfer(poses, 4, bank, names, limits, leg_start=20) == transfer
     for frame in (None, 23, 25):
         assert foot_transfer(poses, frame, bank, names) is None
 
