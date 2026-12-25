@@ -9,6 +9,7 @@
 import numpy as np
 import pytest
 import torch
+from ablate_g1_wrist import active_colliders, isolate
 from course_relay import LedgeRelay
 from course_support import (
     APPROACH_FRAMES,
@@ -24,6 +25,40 @@ from course_support import (
 )
 from score_hand_support import first_attempt, foot_transfer, measure_leg, ordered_support, push_motion, source_edge
 from score_motion import sequences
+
+from pxr import Usd, UsdGeom, UsdPhysics
+
+
+@pytest.mark.parametrize("keep", ["pad", "mesh", "none", "no_forearm"])
+def test_wrist_ablation_preserves_mass_and_accounts_for_instanced_colliders(keep):
+    stage = Usd.Stage.CreateInMemory()
+    root = stage.DefinePrim("/Robot", "Xform")
+    stage.SetDefaultPrim(root)
+    stage.DefinePrim("/Mesh", "Xform")
+    UsdPhysics.CollisionAPI.Apply(UsdGeom.Cube.Define(stage, "/Mesh/box").GetPrim())
+    for side in ("left", "right"):
+        path = f"/Robot/{side}_wrist_yaw_link"
+        link = stage.DefinePrim(path, "Xform")
+        UsdPhysics.MassAPI.Apply(link).CreateMassAttr(0.18)
+        UsdPhysics.CollisionAPI.Apply(UsdGeom.Sphere.Define(stage, path + "/rubber_hand").GetPrim())
+        mesh = stage.DefinePrim(path + "/collisions")
+        mesh.GetReferences().AddInternalReference("/Mesh")
+        mesh.SetInstanceable(True)
+        assert mesh.IsInstance()
+        for joint in ("wrist_pitch", "wrist_roll", "elbow"):
+            other = stage.DefinePrim(f"/Robot/{side}_{joint}_link", "Xform")
+            UsdPhysics.MassAPI.Apply(other).CreateMassAttr(0.18)
+            UsdPhysics.CollisionAPI.Apply(
+                UsdGeom.Cube.Define(stage, other.GetPath().AppendChild("collisions")).GetPrim()
+            )
+    isolate(stage, keep)
+    for link in root.GetChildren():
+        names = {p.name for p in active_colliders(link)}
+        if link.GetName().endswith("wrist_yaw_link"):
+            assert names == {"pad": {"rubber_hand"}, "mesh": {"box"}, "none": set(), "no_forearm": set()}[keep]
+        else:
+            assert names == (set() if keep == "no_forearm" else {"collisions"})
+        assert UsdPhysics.MassAPI(link).GetMassAttr().Get() == pytest.approx(0.18)
 
 
 def test_foot_transfer_keeps_one_pose_match_across_joints_and_requires_a_full_window():
