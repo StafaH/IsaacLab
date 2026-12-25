@@ -22,6 +22,7 @@ import numpy as np
 from course_support import CONTACT_LINKS, LOAD, MIN_RISE, PAD_RADIUS, SAMPLES, SupportHistory, ledges
 from make_ledge_practice import approach_face
 from parkour_clips import link_poses
+from score_motion import sequence_error, sequences
 
 
 def ordered_support(hands, feet, height, force):
@@ -152,6 +153,29 @@ def source_edge(layout, start_xy):
     return np.array([*lip, top, *inward, top - slab])
 
 
+def push_motion(poses, reference, limits, first_hand, first_foot):
+    """Compare the press with the training clip, separately from held-out course motion.
+
+    Include 0.4 seconds on each side of the hand-to-foot transfer. Report missing measurements for
+    incomplete transfers. Each 0.4 second window matches one full window of the original ascent.
+    """
+    if first_hand is None or first_foot is None or first_foot <= first_hand:
+        return None
+    section = poses[max(0, first_hand - 12) : first_foot + 13]
+    windows = sequences(section)
+    if not len(windows):
+        return None
+    error = sequence_error(windows, sequences(reference))
+    excess = np.maximum(section - limits[:, 1], limits[:, 0] - section)
+    return {
+        "frames": len(section),
+        "windows": len(windows),
+        "mean_rms_deg": float(error.mean()),
+        "limit_frames_over_0.01_rad": int(np.sum((excess > 0.01).any(1))),
+        "max_excess_deg": float(np.rad2deg(excess.max(initial=0))),
+    }
+
+
 def source_clips(path, motions, usd):
     """Reconstruct ordered support in single-obstacle trials at the source clip's own height."""
     from pxr import Usd
@@ -177,6 +201,12 @@ def source_clips(path, motions, usd):
     joints = [data["joint_names"].tolist().index(name) for name in CSV_JOINTS]
     root, q, loads = data["root"], data["joint_pos"], data["normal_z"]
     done, completed, origin = data["done"], data["goal_completed"], data["origin"]
+    if "joint_pos_limits" in data and "clip_joint_pos" in data:
+        reference = data["clip_joint_pos"][:, data["moved"]][:, joints]
+        limits = data["joint_pos_limits"][joints]
+        tasks = data["tasks"]
+    else:
+        reference = None
     rows = []
     for i, (task, rung) in enumerate(zip(data["eval_task"], data["rung"], strict=True)):
         if task not in edges or rung not in (0, 4):
@@ -192,6 +222,11 @@ def source_clips(path, motions, usd):
             for j, (p, r) in enumerate(link_poses(robot, state, CONTACT_LINKS)):
                 positions[:, j] = p + r.apply(mounts[j]) if j < 2 else p
         outcome = measure_leg(edges[task], positions, force, state[:, 2])
+        if reference is not None:
+            _, start, goal, _ = tasks[task]
+            outcome["push_motion"] = push_motion(
+                state[:, 7:], reference[start : goal + 1], limits, outcome["first_hand"], outcome["first_foot"]
+            )
         rows.append({"id": i, "task": names[task], "rung": int(rung), "n": end, "success": success, **outcome})
     if not rows:
         raise ValueError("No nominal or displaced starts on a source ascent")

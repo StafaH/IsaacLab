@@ -22,7 +22,7 @@ from course_support import (
     placements,
     progress_to_edge,
 )
-from score_hand_support import first_attempt, measure_leg, ordered_support, source_edge
+from score_hand_support import first_attempt, measure_leg, ordered_support, push_motion, source_edge
 
 
 def test_source_attempt_excludes_reset_pose_and_later_success():
@@ -576,3 +576,18 @@ def test_source_scoring_does_not_depend_on_demonstrated_hand_contact():
     np.testing.assert_allclose(source_edge(layout, [0, 2]), [0, 1.4, 0.51, 0, -1, 0.45])
     result = measure_leg(edge, np.zeros((5, 4, 3)), np.zeros((5, 4)), np.zeros(5))
     assert not result["supported"] and not result["bilateral"]
+
+
+def test_push_motion_requires_transfer_and_scores_limits_without_clipping_poses():
+    poses = np.zeros((90, 2))
+    limits = np.array([[-1, 1], [-1, 1]])
+    poses[18, 0] = 2  # Outside the comparison interval.
+    poses[31, 1] = -1.1
+    assert push_motion(poses, poses, limits, None, 42) is None
+    assert push_motion(poses, poses, limits, 31, 24) is None
+    same = push_motion(poses, poses[19:55], limits, 31, 42)
+    assert same["frames"] == 36
+    assert same["mean_rms_deg"] == pytest.approx(0, abs=1e-6)
+    assert same["limit_frames_over_0.01_rad"] == 1
+    assert same["max_excess_deg"] == pytest.approx(np.rad2deg(0.1))
+    assert push_motion(poses, np.zeros_like(poses), limits, 31, 42)["mean_rms_deg"] > 0
