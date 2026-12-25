@@ -34,12 +34,16 @@ def ordered_support(hands, feet, height, force):
     n = len(height)
     first = int(feet.argmax()) if feet.any() else n
     kept = np.zeros_like(hands)
+    all_presses = np.zeros_like(hands)
     for side in range(2):
         change = np.diff(hands[:, side].astype(int), prepend=0, append=0)
         for start, end in zip(np.flatnonzero(change == 1), np.flatnonzero(change == -1), strict=True):
+            if end - start >= SAMPLES:
+                all_presses[start:end, side] = True
             if min(first, end) - start >= SAMPLES:
                 kept[start:end, side] = True
     shared = (kept[1:] & kept[:-1]).any(1)
+    with_reloads = (all_presses[1:] & all_presses[:-1]).any(1) & kept.any()
     both = kept.all(1)
     return {
         "touched": bool(hands[:first].any()),
@@ -47,6 +51,7 @@ def ordered_support(hands, feet, height, force):
         "bilateral": bool(n >= SAMPLES and np.lib.stride_tricks.sliding_window_view(both, SAMPLES).all(1).any()),
         "support_intervals": int(shared.sum()),
         "supported_rise_m": float(np.diff(height)[shared].sum()),
+        "rise_with_reloads_m": float(np.diff(height)[with_reloads].sum()),
         "peak_hand_n": float(force.max(initial=0)),
         "first_hand": int(kept.any(1).argmax()) if kept.any() else None,
         "first_foot": first if first < n else None,
@@ -72,6 +77,9 @@ def all_starts(path, motions):
         raise ValueError("Record the evaluation with --support_audit")
     tasks, rung = data["support_task"], data["support_rung"]
     last, success, values = data["support_last"], data["support_success"], data["support_values"]
+    reloads = data.get("support_lift_with_reloads")
+    if reloads is not None and (reloads.shape != values.shape[:2] or not np.isfinite(reloads).all()):
+        raise ValueError("Invalid hand support history for renewed pressure")
     stable = data["support_stable"]
     if not np.isfinite(values).all() or (last < 0).any() or not np.isclose(data["step_dt"], 1 / 30):
         raise ValueError("Expected complete 30 Hz contact records")
@@ -105,6 +113,7 @@ def all_starts(path, motions):
                         "support_intervals": int(intervals),
                         "supported_rise_m": float(lift),
                         "peak_hand_n": float(peak),
+                        **({"rise_with_reloads_m": float(reloads[i, leg])} if reloads is not None else {}),
                     }
                 )
             rows.append(

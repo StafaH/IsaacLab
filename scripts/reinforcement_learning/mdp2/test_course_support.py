@@ -407,11 +407,25 @@ def test_streamed_load_history_matches_independent_windows_across_legs_and_after
             window = slice(14 * leg, 14 * (leg + 1))
             pads = hands[i, window]
             expected = ordered_support(pads, feet[i, window], height[i, window], pads * 70.0)
+            assert history.reloaded[i, leg] == pytest.approx(expected["rise_with_reloads_m"], abs=1e-5)
             actual = history.values[i, leg]
             for j, key in enumerate(
                 ("touched", "supported", "bilateral", "support_intervals", "supported_rise_m", "peak_hand_n"), 1
             ):
                 assert actual[j] == pytest.approx(float(expected[key]), abs=1.0e-5)
+
+
+def test_renewed_wrist_load_keeps_the_hand_first_requirement_and_excludes_unloaded_lift():
+    hands = np.zeros((9, 2), dtype=bool)
+    hands[:3, 0] = True
+    hands[5:, 1] = True
+    height = np.array([0, 0.02, 0.03, 0.15, 0.19, 0.2, 0.26, 0.28, 0.31])
+    feet = np.arange(9) >= 3
+    result = ordered_support(hands, feet, height, hands * 70.0)
+    assert result["supported_rise_m"] == pytest.approx(0.03)
+    assert result["rise_with_reloads_m"] == pytest.approx(0.14)
+    feet[1] = True
+    assert ordered_support(hands, feet, height, hands * 70.0)["rise_with_reloads_m"] == 0
 
 
 def test_push_window_reaches_peak_pelvis_height_with_a_pad_on_the_box():

@@ -160,6 +160,8 @@ class SupportHistory:
         self.foot = torch.zeros(count, device=device, dtype=torch.bool)
         self.streak = torch.zeros(count, 2, dtype=torch.long, device=device)
         self.height = self.values.new_zeros(count, SAMPLES - 1)
+        self.all_streak = torch.zeros_like(self.streak)
+        self.reloaded = self.values.new_zeros(count, legs)
 
     def observe(self, live, stage, edge, links, force, height):
         """Use the same pre-step poses and signed loads as the independent USD reconstruction."""
@@ -182,6 +184,13 @@ class SupportHistory:
         # overlap, including when the other hand qualifies, so count only the last one.
         start = torch.where(before, self.height[:, -1], self.height[:, 0])
         delta = torch.where(loaded, height - start, 0.0)
+        # Secondary measure. After a valid hand-first entry, also count new pressure windows
+        # following foot placement. No interval between two separate presses earns any lift.
+        self.all_streak.masked_fill_(fresh[:, None], 0)
+        continuous = (self.all_streak >= SAMPLES).any(1)
+        self.all_streak.copy_(torch.where(active[:, None] & pad, self.all_streak + 1, 0))
+        any_load = (self.all_streak >= SAMPLES).any(1)
+        previous = torch.where(continuous, self.height[:, -1], self.height[:, 0])
         self.height.copy_(self.height.roll(-1, dims=1))
         self.height[:, -1] = height
         row = self.values[self.worlds, leg]
@@ -192,12 +201,14 @@ class SupportHistory:
         row[:, 4] += loaded * torch.where(before, 1, SAMPLES - 1)
         row[:, 5] += delta
         row[:, 6] = torch.maximum(row[:, 6], torch.where(active, force[:, :2].amax(1), 0.0))
+        self.reloaded[self.worlds, leg] += torch.where(any_load & row[:, 2].bool(), height - previous, 0.0)
         self.values[self.worlds, leg] = row
 
     def export(self, task, rung, success, stable):
         return {
             "support_fields": np.array(self.fields),
             "support_values": self.values.cpu().numpy(),
+            "support_lift_with_reloads": self.reloaded.cpu().numpy(),
             "support_task": task.cpu().numpy(),
             "support_rung": rung.cpu().numpy(),
             "support_last": self.previous.cpu().numpy(),
