@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-# Every run learns a new policy from random weights. No teacher, warm start or course expert.
+# Every run starts from random weights, including any concurrently learned residual tracker.
 # First run RUN_ROOT prepare, then RUN_ROOT METHOD SEED. Input data are raw motions in v20/motions.
 set -euo pipefail
 root=$1 method=$2
@@ -112,6 +112,7 @@ if [[ ${LIFT_STARTS:-0} == 1 ]]; then opts+=(--lift_starts); fi
 if [[ ${SUPPORTED_CLEARANCE:-0} == 1 ]]; then opts+=(--supported_clearance); fi
 if [[ ${FOOT_TRANSFER:-0} == 1 ]]; then opts+=(--foot_transfer); fi
 if [[ ${MOTION_FEEDBACK:-0} == 1 ]]; then opts+=(--motion_feedback); fi
+if [[ -n ${JOINT_TRACKER:-} ]]; then opts+=(--joint_tracker "$JOINT_TRACKER"); fi
 if [[ -n ${STYLE_WEIGHT:-} ]]; then opts+=(--style "$STYLE_WEIGHT"); fi
 grace=10
 if [[ -n ${PROBE_DYNAMICS:-} ]]; then

@@ -12,6 +12,7 @@ from course_practice import (
     COMMAND_RMS,
     MotionUpdates,
     PairedPractice,
+    TrackingSplit,
     correction,
     feedback_targets,
     filtered_change,
@@ -27,6 +28,34 @@ from course_practice import (
 from hybrid_ppo import HybridPPO
 from probe_motion_dynamics import BODY, JOINTS, STEPS
 from score_paired_practice import check_weights
+
+
+@pytest.mark.parametrize("preview", [0, 3])
+def test_tracking_labels_use_the_student_state_and_skip_episode_and_preview(preview):
+    # Five sensor entries, two actions, three episode entries and a four-entry reference.
+    split = TrackingSplit(16, 7 + preview, 14 + preview, 4, 2, preview)
+    critic = torch.arange(16 * (14 + preview), dtype=torch.float32).view(16, -1)
+    assert split.student == slice(0, 14)
+    assert split.labels == slice(12, 14)
+    assert split.tracker == slice(14, 16)
+    inputs = split.inputs(critic, split.labels)
+    assert inputs.shape == (2, split.width)
+    torch.testing.assert_close(inputs, critic[12:14, [0, 1, 2, 3, 4, 10, 11, 12, 13]])
+    # Recover the reference plus the correction after the course actuator's scale and offset.
+    default = torch.tensor([0.8, -0.2])
+    scale = torch.tensor([0.5, 0.25])
+    residual = torch.tensor([0.3, 0.6])
+    correction = torch.tensor([[1.0, -1.0], [-0.5, 0.25]])
+    for rows in (split.labels, split.tracker):
+        action = split.actions(critic, rows, [2, 0], correction, residual, default, scale)
+        torch.testing.assert_close(action * scale + default, critic[rows, [12, 10]] + correction * residual)
+
+
+def test_tracking_split_rejects_partial_roles_and_unknown_critic_layouts():
+    with pytest.raises(ValueError, match="eight"):
+        TrackingSplit(12, 7, 14, 4, 2, 0)
+    with pytest.raises(ValueError, match="observations"):
+        TrackingSplit(16, 7, 15, 4, 2, 0)
 
 
 def test_audit_distinguishes_a_uniform_warmup_tied_priorities_and_misassigned_credit():

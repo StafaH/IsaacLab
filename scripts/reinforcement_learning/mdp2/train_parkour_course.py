@@ -51,6 +51,7 @@ from course_support import (
     ClimbSupport,
     SupportedClearance,
     SupportHistory,
+    TrackingSupport,
     course_ledges,
     support_termination,
 )
@@ -374,6 +375,11 @@ parser.add_argument("--route_preview", action="store_true", help="Show the actor
 parser.add_argument(
     "--motion_feedback", action="store_true", help="Guide PPO tracking means with bounded model-based corrections"
 )
+parser.add_argument(
+    "--joint_tracker",
+    choices=("learned", "reference", "disabled"),
+    help="Train a residual tracker alongside the course actor and select the source of its tracking labels",
+)
 parser.add_argument("--stop_practice", action="store_true", help="End half of short course practice at the next goal")
 parser.add_argument(
     "--practice_rule",
@@ -441,6 +447,19 @@ if args.stop_practice and not args.full_courses:
     parser.error("Stop practice needs separate full and practice worlds")
 if args.motion_feedback and (not args.practice_rule or args.distill or args.tracker or args.action_scale <= 0):
     parser.error("Motion feedback requires paired practice with a positive action scale and no external targets")
+if args.joint_tracker and (
+    not args.practice_rule
+    or args.motion_feedback
+    or args.tracker
+    or args.distill
+    or args.teacher_log
+    or args.action_scale <= 0
+    or args.frozen
+    or args.schedule != "fixed"
+    or args.num_envs % 8
+    or (args.num_envs // 8 * args.steps) % args.minibatches
+):
+    parser.error("Joint tracking requires fixed from-scratch paired practice with divisible tracking minibatches")
 if args.practice_rule and (
     not args.full_courses
     or not args.course_offsets
@@ -1236,12 +1255,14 @@ k = 0  # The iteration, which the training loop advances; the unsafe schedule re
 draw()
 obs = attach_preview(env.reset()[0])
 start(torch.ones(N, dtype=torch.bool, device=DEVICE))
-learners = []
-for a in range(A):
+
+
+def make_learner(rows, width, imitation=False):
+    """Keep actions, returns and running statistics local to the policy that controlled each row."""
     ppo = HybridPPO(
-        obs["policy"].shape[1],
+        width,
         env.mdp.action_dim,
-        TA,
+        rows.stop - rows.start,
         DEVICE,
         args.hidden,
         args.steps,
@@ -1256,13 +1277,36 @@ for a in range(A):
         entropy=args.entropy,
         init_std=args.init_std,
         critic_dim=obs["critic"].shape[1],
-        kinds=meta["kind"][train[a]],
+        kinds=meta["kind"][rows],
         kind_norm=args.kind_norm,
-        imitation=args.teacher is not None or args.distill is not None or args.motion_feedback,
+        imitation=imitation,
     )
-    ppo.gamma = gamma[train[a]]
+    ppo.gamma = gamma[rows]
     ppo.imitation_coef.fill_(args.imitation)
-    learners.append(ppo)
+    return ppo
+
+
+split = None
+if args.joint_tracker:
+    body = env.scene["robot"]
+    split = practice.TrackingSplit(
+        T,
+        obs["policy"].shape[1],
+        obs["critic"].shape[1],
+        len(body.joint_names) + 3 * body.num_bodies,
+        env.mdp.action_dim,
+        3 if args.route_preview else 0,
+    )
+    train[0] = split.student
+imitate = args.teacher is not None or args.distill is not None or args.motion_feedback or split is not None
+learners = [make_learner(rows, obs["policy"].shape[1], imitate) for rows in train]
+if split is not None:
+    guide = make_learner(split.tracker, split.width)
+    guide_stats = zeros(2, 3)
+    guide_targets = zeros(train[0].stop, env.mdp.action_dim)
+    guide_weights = zeros(train[0].stop)
+    if args.joint_tracker != "disabled":
+        guide_weights[split.labels] = 1.0
 if args.allocation == "transfer":
     reference = full_family if terrain_ladder is not None else is_tower[full_tasks]
     transfer = CourseTransfer(learners[0], torch.arange(full_count, device=DEVICE), reference, TASKS)
@@ -1604,8 +1648,15 @@ if args.practice_rule:
     families = torch.where(walking, 0, torch.where(descent, -1, 1))
     q, v = [arrays[mdp2.term_state(START, key)].torch for key in ("clip_joint_pos", "clip_joint_vel")]
     reference = torch.cat((q[:, moved], motion.horizon * v[:, moved], pelvis), dim=1)
+    # Only the on-policy course actor's tracking states can propose updates to its head.
+    student_rows = train[0]
     updates = practice.MotionUpdates(
-        learners[0], reference, eligible, T // 4, args.ema, feedback_scale=SCALE if args.motion_feedback else None
+        learners[0],
+        reference,
+        eligible,
+        student_rows.stop - 3 * T // 4,
+        args.ema,
+        feedback_scale=SCALE if args.motion_feedback else None,
     )
     paired = practice.PairedPractice(
         paired_rows, args.seed, updates, tasks, stride, root_pose, families[eligible], SCALE
@@ -1779,6 +1830,9 @@ if args.support_climbs:
     )
     match = ApproachMatch(paths.to(DEVICE), T) if args.match_approach else None
     support = ClimbSupport(ledge_table, T, args.recovery_steps, missed, match, transfer=args.foot_transfer)
+    if split is not None and approaches is not None:
+        source_rows = slice(split.labels.start, T)
+        source_support = TrackingSupport(approaches.library, TASKS, T // 4)
 if args.recovery_steps:
     if args.recovery_steps < 0 or not args.progress:
         parser.error("--recovery_steps requires a positive delay and --progress")
@@ -1856,6 +1910,15 @@ def evaluation_input(policy_obs):
 
 def prepare_finish():
     """Renew training clocks or record evaluation poses before a step can reset a world."""
+    if split is not None and approaches is not None:
+        source_support.observe(
+            meta["task"][source_rows],
+            episode[source_rows, 0],
+            tile_origin[meta["tile"][source_rows]],
+            robot.data.body_link_pose_w.torch[source_rows, support_links, :7],
+            support_sensor.data.net_normal_forces_w_history.torch[source_rows, 0, support_ids, 2],
+            robot.data.root_link_pose_w.torch[source_rows, 2],
+        )
     if finish_clock is not None:
         full = slice(full_count)
         finish_clock.check(episode[full], meta["task"][full], stage[full])
@@ -1955,6 +2018,21 @@ def take_step(obs, step):
         eval_input = evaluation_input(obs["policy"])
         targets = teacher_actions(obs) if teacher else None
         tracks = (meta["kind"][:T] == 1).float()
+        if split is not None:
+            critic = obs["critic"]
+            residual = guide.act(split.inputs(critic, split.tracker), critic[split.tracker])
+            actions[split.tracker] = split.actions(
+                critic, split.tracker, moved, residual, RESIDUAL, default_joint_pos, SCALE
+            )
+            # Query the current guide on the student's states. The sampled action on the
+            # independent tracker trajectory is never a label or a student PPO sample.
+            correction = guide.agent.actor(guide.agent.obs(split.inputs(critic, split.labels)))
+            if args.joint_tracker == "reference":
+                correction.zero_()
+            guide_targets[split.labels] = split.actions(
+                critic, split.labels, moved, correction, RESIDUAL, default_joint_pos, SCALE
+            )
+            targets, tracks = guide_targets, guide_weights
         if expert is not None:
             full_obs = obs["critic"][:T, :FULL]
             labels = expert.actor(expert.obs(full_obs))
@@ -1987,7 +2065,7 @@ def take_step(obs, step):
     obs, reward, terminated, truncated, _ = env.step(control)
     if paired is not None:
         if step < practice.STEPS:
-            updates.observe(step, dynamics_state(slice(0, T)), control[:T] + default_joint_pos)
+            updates.observe(step, dynamics_state(student_rows), control[student_rows] + default_joint_pos)
         if boundary:
             paired.start(robot, obs["policy"], terminated | truncated)
         elif paired.running:
@@ -2027,10 +2105,22 @@ def delay_course_credit(shaping, gain, waypoint, gap, reset, swing):
     return shaping
 
 
+def record_guide(learned, terminated, truncated, done):
+    """Record the guide rollout and diagnostics for each of the two tracking cohorts."""
+    rows = split.tracker
+    guide.record(learned[rows], terminated[rows], truncated[rows])
+    if approaches is not None:
+        source_support.record(done[source_rows])
+    for stats_row, rows in zip(guide_stats, (split.labels, split.tracker)):
+        stats_row.add_(torch.stack((done[rows].sum(), terminated[rows].sum(), (length[rows] * done[rows]).sum())))
+
+
 def rollout(obs):
     """Collect a rollout: the training worlds explore and feed their learner, the evaluation worlds do neither."""
     if paired is not None:
-        updates.begin(meta["task"][:T], episode[:T], length[:T], dynamics_state(slice(0, T)))
+        updates.begin(
+            meta["task"][student_rows], episode[student_rows], length[student_rows], dynamics_state(student_rows)
+        )
     for step in range(args.steps):
         obs, reward, terminated, truncated = take_step(obs, step)
         # Observation refresh can recompute the course and clear its one-step "advanced" state.
@@ -2177,6 +2267,8 @@ def rollout(obs):
 
         done = terminated | truncated
         length.add_(1.0)
+        if split is not None:
+            record_guide(learned, terminated, truncated, done)
         success = completed.float()
         task_index = meta["kind"][:T] * TASKS + meta["task"][:T]
         if transfer is not None:
@@ -2423,6 +2515,9 @@ for k in range(1, args.iterations + 1):
             decayed = min(max((k / args.iterations - kl_begin) / (kl_end - kl_begin), 0.0), 1.0)
             ppo.kl.fill_(args.kl * (args.kl_final / args.kl) ** decayed)
         ppo.update(obs["policy"][train[a]], obs["critic"][train[a]], transfer=transfer)
+    if split is not None:
+        guide.kl.copy_(learners[0].kl)
+        guide.update(split.inputs(obs["critic"], split.tracker), obs["critic"][split.tracker])
     if style is not None and not args.frozen:
         # Early on, every training world may track: the discriminator learns once goal worlds give transitions.
         fake = torch.cat(style_fake)
@@ -2477,6 +2572,17 @@ for k in range(1, args.iterations + 1):
             motion_totals.zero_()
         if paired is not None:
             row["practice"] = paired.log()
+        if split is not None:
+            row["joint_tracker"] = {
+                "fields": ["episodes", "terminated", "steps"],
+                "student": guide_stats[0].tolist(),
+                "tracker": guide_stats[1].tolist(),
+                "worlds_each": T // 8,
+                "std": guide.agent.log_std.exp().mean().item(),
+            }
+            guide_stats.zero_()
+            if approaches is not None:
+                row["tracking_support"] = source_support.log()
         if support is not None:
             row["climb_support"] = support.log()
         if supported_clearance is not None:

@@ -206,6 +206,53 @@ class SupportHistory:
         }
 
 
+class TrackingSupport:
+    """Separate failure to reproduce support in tracking from failure to transfer to a course.
+
+    Include completed episodes starting before first hand proximity on a source ascent.
+    The first half of the input rows belongs to the course actor, the second to the tracker.
+    """
+
+    def __init__(self, library, tasks, count):
+        self.table = library.new_zeros(tasks, 7)
+        self.ids = library[:, 0].long()
+        x, y, z, angle, rise, first = library[:, 3:9].unbind(1)
+        self.table[self.ids] = torch.stack((x, y, z, angle.cos(), angle.sin(), rise, first), dim=1)
+        self.history = SupportHistory(count, 1, library.device)
+        self.stage = torch.zeros_like(self.history.previous)
+        self.actor = self.stage.clone()
+        self.actor[count // 2 :] = tasks
+        self.totals = library.new_zeros(2 * tasks, 6)
+
+    def observe(self, task, start, origin, links, force, height):
+        """Sample just before stepping, so an episode reset cannot replace the terminal observation."""
+        edge = self.table[task]
+        self.valid = start < edge[:, 6]
+        self.index = self.actor + task
+        edge[:, :3] += origin
+        self.history.observe(self.valid, self.stage, edge, links, force, height)
+
+    def record(self, done):
+        """Accumulate only finished attempts. Keep partial histories across reporting boundaries."""
+        history = self.history
+        _, touch, support, both, _, _, _ = history.values[:, 0].unbind(1)
+        foot = history.foot.float()
+        values = torch.stack((torch.ones_like(foot), touch, support, both, foot, support * foot), dim=1)
+        self.totals.index_add_(0, self.index, values * (self.valid & done)[:, None])
+        history.values.masked_fill_(done[:, None, None], 0.0)
+        history.previous.masked_fill_(done, -1)
+
+    def log(self):
+        per_actor = self.totals.view(2, -1, 6)[:, self.ids].long().tolist()
+        self.totals.zero_()
+        return {
+            "tasks": self.ids.tolist(),
+            "fields": ["attempts", "touch", "support", "both", "foot", "support_then_foot"],
+            "student": per_actor[0],
+            "tracker": per_actor[1],
+        }
+
+
 class SupportedClearance:
     """Keep the survival delay for swing credit earned with a weight-bearing hand on the ledge.
 

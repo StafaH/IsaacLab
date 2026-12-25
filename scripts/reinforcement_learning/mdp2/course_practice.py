@@ -20,6 +20,39 @@ BLOCK = 25  # 250 control steps, including a common reset at the end.
 COMMAND_RMS = 0.025  # radians
 
 
+class TrackingSplit:
+    """Divide the tracking quarter between two on-policy learners in one simulation.
+
+    The course actor drives its own tracking rows and gets simultaneous, detached
+    action labels there. Only the residual tracker sees the next reference frame.
+    Training the same tracker in the reference and disabled controls keeps the
+    environment and optimization budgets matched.
+    """
+
+    def __init__(self, worlds, policy_width, critic_width, reference_width, actions, preview_width):
+        if worlds % 8 or worlds < 8:
+            raise ValueError("Splitting the tracking quarter requires a multiple of eight worlds")
+        if critic_width != policy_width + 3 + reference_width:
+            raise ValueError("Expected full observations followed by episode, reference and optional preview")
+        half = worlds // 8
+        self.student = slice(0, worlds - half)
+        self.labels = slice(worlds - 2 * half, worlds - half)
+        self.tracker = slice(worlds - half, worlds)
+        full = policy_width - preview_width
+        self.sensors = slice(0, full - actions)
+        self.reference = slice(full + 3, full + 3 + reference_width)
+        self.width = full - actions + reference_width
+
+    def inputs(self, critic, rows):
+        """Remove previous actions, episode metadata and preview before appending the reference."""
+        return torch.cat((critic[rows, self.sensors], critic[rows, self.reference]), dim=1)
+
+    def actions(self, critic, rows, moved, correction, residual, default, scale):
+        """Convert residuals into the course actuator's coordinates before the shared low-pass filter."""
+        joints = critic[rows, self.reference][:, moved]
+        return (joints + residual * correction - default) / scale
+
+
 def route_preview(poses, episode, stage):
     """Return the displacement after the current target in its heading frame, zero on the final leg."""
     stride = episode[:, 11].long()

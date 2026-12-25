@@ -14,6 +14,7 @@ from course_support import (
     ApproachMatch,
     ClimbSupport,
     SupportHistory,
+    TrackingSupport,
     approach_state,
     ledges,
     placements,
@@ -237,6 +238,33 @@ def test_lift_practice_ends_before_either_ankle_reaches_the_upper_surface():
     assert before_upper_foot(ankles, edge, 2) == 7
     with pytest.raises(ValueError, match="reach followed"):
         before_upper_foot(ankles, edge, 8)
+
+
+def test_tracking_support_counts_only_pre_reach_starts_and_keeps_policy_roles_separate():
+    library = torch.tensor([[2, 4, 19, 0.0, 0.0, 0.6, 0.0, 0.6, 20]])
+    audit = TrackingSupport(library, 4, 4)
+    tasks = torch.tensor([2, 2, 2, 1])
+    starts = torch.tensor([10, 20, 10, 0])
+    origin = torch.tensor([[1.0, -2.0, 0.1]]).expand(4, -1)
+    links = torch.zeros(4, 4, 7)
+    links[:, :, :3] = torch.tensor([1.1, -2.0, 0.74])
+    links[:, :, 6] = 1
+    force = torch.full((4, 4), 90.0)
+    force[:, 2:] = 0
+    force[0, 2] = 120  # The course actor puts a foot up first.
+    for t in range(4):
+        if t == 3:
+            force[:, 2] = 120
+        audit.observe(tasks, starts, origin, links, force, torch.ones(4))
+        audit.record(torch.full((4,), t == 3))
+        if t == 1:
+            assert audit.log()["tracker"][0] == [0] * 6
+    result = audit.log()
+    assert result["student"] == [[1, 0, 0, 0, 1, 0]]
+    assert result["tracker"] == [[1, 1, 1, 1, 1, 1]]
+    audit.observe(tasks, starts, origin, links, force.zero_(), torch.ones(4))
+    audit.record(torch.ones(4, dtype=torch.bool))
+    assert audit.log()["tracker"] == [[1, 0, 0, 0, 0, 0]]
 
 
 def test_streamed_load_history_matches_independent_windows_across_legs_and_after_reset():
