@@ -7,9 +7,11 @@
 """Measure load-bearing hand use separately from reaching a G1 course waypoint.
 
 Pass the evaluation motion folder, G1 rubber USD and one or more COURSE_TRACE files.
-One row per attempted tall ascent, including falls, is returned for each first-replica
+One row per attempted tall ascent, including falls, is returned for each recorded
 trajectory. A hand must press down on the destination surface before a foot loads it.
 A trace of force magnitudes alone cannot establish the direction of support.
+Use --climb_references with 30 Hz G1 CSVs to compare upper-foot transfers with
+the same set of climbs regardless of hand use.
 Use --source_clips with a single-box --trace to check the original motion tasks at
 nominal and displaced starts. A source tracker has a reference input throughout.
 """
@@ -242,7 +244,34 @@ def source_clips(path, motions, usd):
     return rows
 
 
-def check_trace(path, motions, robot):
+def foot_transfer(joints, first_foot, bank, names, limits=None):
+    """Compare 0.8 seconds either side of upper-foot load, regardless of hand use.
+
+    Return missing for incomplete windows. All joints share the nearest reference
+    sequence so a mismatched arm or leg cannot be matched to another phase.
+    """
+    if first_foot is None or first_foot < 24 or first_foot + 24 >= len(joints):
+        return None
+    section = joints[first_foot - 24 : first_foot + 25]
+    windows = sequences(section)
+    distance = np.sum(bank**2, axis=1) - 2 * windows @ bank.T
+    nearest = bank[distance.argmin(axis=1)]
+    delta = np.rad2deg(windows - nearest).reshape(len(windows), len(names), 5)
+    errors = np.sqrt(np.mean(delta**2, axis=(0, 2)))
+    worst = int(errors.argmax())
+    result = {
+        "mean_rms_deg": float(np.sqrt(np.mean(delta**2, axis=(1, 2))).mean()),
+        "worst_joint": str(names[worst]),
+        "worst_joint_rms_deg": float(errors[worst]),
+        "peak_joint_rad_s": float(np.abs(np.diff(section, axis=0)).max() * 30),
+    }
+    if limits is not None:
+        excess = np.maximum(section - limits[:, 1], limits[:, 0] - section)
+        result["max_excess_deg"] = float(np.rad2deg(excess.max(initial=0)))
+    return result
+
+
+def check_trace(path, motions, robot, bank=None):
     """Reconstruct wrist pads from the asset and poses, independently of the training reward history."""
     from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
 
@@ -251,6 +280,7 @@ def check_trace(path, motions, robot):
         raise ValueError("Expected 30 Hz traces with signed vertical forces")
     order = [data["vertical_links"].tolist().index(name) for name in CONTACT_LINKS]
     joints = list(range(7)) + [7 + data["joint_names"].tolist().index(name) for name in CSV_JOINTS]
+    limits = data["joint_pos_limits"][np.array(joints[7:]) - 7] if "joint_pos_limits" in data else None
     mounts = pad_mounts(robot)
     frames = data["frames"]
     loads = data["vertical_forces"]
@@ -278,8 +308,11 @@ def check_trace(path, motions, robot):
             parts = link_poses(robot, state, CONTACT_LINKS)
             positions = [p + r.apply(mounts[j]) if j < 2 else p for j, (p, r) in enumerate(parts)]
             outcome = measure_leg(edge, np.stack(positions, axis=1), force[mask], state[:, 2])
+            if bank is not None:
+                outcome["foot_transfer"] = foot_transfer(state[:, 7:], outcome["first_foot"], bank, CSV_JOINTS, limits)
             rows.append(
                 {
+                    "world": i,
                     "layout": int(clip.split("_")[1]),
                     "rung": int(data["rung"][i]),
                     "leg": leg,
@@ -304,6 +337,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--all_starts", action="store_true", help="Report all first episodes from --support_audit")
     mode.add_argument("--source_clips", action="store_true", help="Report single-obstacle attempts from --trace")
+    mode.add_argument("--climb_references", type=Path, nargs="+", help="30 Hz climb CSVs in G1 joint order")
     args = parser.parse_args()
     if args.all_starts:
         reports = {str(path): all_starts(path, args.motions) for path in args.traces}
@@ -311,5 +345,11 @@ if __name__ == "__main__":
         reports = {str(path): source_clips(path, args.motions, args.robot) for path in args.traces}
     else:
         robot = Usd.Stage.Open(str(args.robot))
-        reports = {str(path): check_trace(path, args.motions, robot) for path in args.traces}
+        bank = None
+        if args.climb_references:
+            clips = [np.loadtxt(path, delimiter=",", ndmin=2) for path in args.climb_references]
+            if any(c.shape[1] != 36 or len(c) < 13 or not np.isfinite(c).all() for c in clips):
+                parser.error("Expected 13 or more poses per reference with seven root coordinates and 29 joints")
+            bank = np.concatenate([sequences(clip[:, 7:]) for clip in clips])
+        reports = {str(path): check_trace(path, args.motions, robot, bank) for path in args.traces}
     print(json.dumps(reports, indent=2, allow_nan=False))

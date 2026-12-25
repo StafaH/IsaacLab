@@ -22,7 +22,22 @@ from course_support import (
     placements,
     progress_to_edge,
 )
-from score_hand_support import first_attempt, measure_leg, ordered_support, push_motion, source_edge
+from score_hand_support import first_attempt, foot_transfer, measure_leg, ordered_support, push_motion, source_edge
+from score_motion import sequences
+
+
+def test_foot_transfer_keeps_one_pose_match_across_joints_and_requires_a_full_window():
+    # Matching the knee separately to the second clip would hide half of its error.
+    poses = np.tile([0.0, 0.2], (49, 1))
+    bank = np.concatenate([sequences(np.zeros_like(poses)), sequences(np.full_like(poses, 0.3))])
+    names = ["shoulder", "knee"]
+    limits = np.array([[-1, 1], [-0.1, 0.1]])
+    transfer = foot_transfer(poses, 24, bank, names, limits)
+    assert transfer["worst_joint"] == "knee"
+    assert transfer["mean_rms_deg"] == pytest.approx(np.rad2deg(0.2 / np.sqrt(2)))
+    assert transfer["max_excess_deg"] == pytest.approx(np.rad2deg(0.1))
+    for frame in (None, 23, 25):
+        assert foot_transfer(poses, frame, bank, names) is None
 
 
 def test_source_attempt_excludes_reset_pose_and_later_success():

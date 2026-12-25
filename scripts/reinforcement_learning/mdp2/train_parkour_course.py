@@ -435,9 +435,8 @@ parser.add_argument("--playback", action="store_true", help="Show the clips them
 parser.add_argument(
     "--trace", default=None, help="Path of an NPZ of the joints of the evaluation worlds under the final policy"
 )
-parser.add_argument(
-    "--course_trace", help="Record the first replica of each start during a frozen first-episode course evaluation"
-)
+parser.add_argument("--course_trace", help="Record trajectories during a frozen first-episode course evaluation")
+parser.add_argument("--trace_replicas", type=int, default=1, help="Number of full task and start grids to record")
 parser.add_argument("--support_audit", action="store_true", help="Record loaded climbs from all course replicas")
 parser.add_argument(
     "--lead_in", type=float, default=0.0, help="Signed approach offset along the reverse goal heading [m]"
@@ -521,6 +520,8 @@ if args.contact_regions and not (args.frozen and args.first_episode):
     parser.error("Contact diagnostics require a frozen first-episode evaluation")
 if args.course_trace and not (args.frozen and args.first_episode):
     parser.error("Course traces require a frozen first-episode evaluation")
+if args.trace_replicas < 1 or (args.trace_replicas != 1 and not args.course_trace):
+    parser.error("--trace_replicas requires a positive count and --course_trace")
 if args.drop_audit and not (args.frozen and args.first_episode and args.ladder == "0,1"):
     parser.error("A drop audit requires frozen first episodes from the floor and the box")
 if args.drop_distance is not None and not (
@@ -978,6 +979,8 @@ if TASKS * len(ladder) > EA:
     parser.error(f"Use at least --eval_envs {A * TASKS * len(ladder)} to cover every task and ladder entry.")
 if args.frozen and EA % (TASKS * len(ladder)):
     parser.error(f"Balanced frozen evaluation requires --eval_envs in multiples of {A * TASKS * len(ladder)}.")
+if args.course_trace and args.trace_replicas * TASKS * len(ladder) > EA:
+    parser.error("--trace_replicas exceeds the number of complete evaluation grids")
 slot = torch.arange(E, device=DEVICE) % EA
 rung, eval_task = ladder[slot % len(ladder)], (slot // len(ladder)) % TASKS
 paired = None
@@ -1808,9 +1811,9 @@ if args.frozen:
     final_target = root_pose[tasks[eval_task, 2], :3] + tile_origin[tasks[eval_task, 0]]
     finish_history = FinishHistory(final_target, steps(1.0), **cfg.task.quantities["at_goal"].params)
 if args.course_trace:
-    # Pick the first replica before any outcomes are known. Keep only the poses and contacts from
+    # Pick the first replicas before any outcomes are known. Keep only the poses and contacts from
     # the very same episodes used for the score, including the initial pose and excluding any reset.
-    replicas = TASKS * len(ladder)
+    replicas = TASKS * len(ladder) * args.trace_replicas
     recorded = slice(T, T + replicas)
     trace_origin = tile_origin[tasks[eval_task[:replicas], 0]]
     trace_sensor = env.scene["contact_forces"]
@@ -2822,6 +2825,7 @@ if args.course_trace:
         terms=trace_flags.cpu().numpy(),
         term_names=np.array(terminations),
         joint_names=np.array([robot.joint_names[joint] for joint in moved]),
+        joint_pos_limits=robot.data.joint_pos_limits.torch[0, moved].cpu().numpy(),
         contact_names=np.array(trace_sensor.sensor_names),
         task_names=np.array(names),
         eval_task=eval_task[:replicas].cpu().numpy(),
