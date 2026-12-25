@@ -42,6 +42,10 @@ elif [[ ${REPLICATION:-0} == ledge_test ]]; then
     version=ledge_test seed=218 worlds=4672 split=--ledge_test iterations=480
     sets=lines:32000-32023,towers:32100-32123,mixed:32200-32223
     courses=$(seq -s, 32000 32023),$(seq -s, 32100 32123),$(seq -s, 32200 32223)
+    # Reproduce the frozen relay when a climber is supplied. Explicit overrides are for ablations.
+    if [[ -n ${LEDGE_ACTOR:-} ]]; then
+        : "${LEDGE_COMMAND:=turn}" "${LEDGE_BRAKE:=1}" "${LEDGE_STAND:=1}"
+    fi
 elif [[ ${REPLICATION:-0} == walk_test ]]; then
     # Independent layouts for the walking allocation intervention.
     version=walk_test seed=213 worlds=3136 split=--walk_test
