@@ -517,6 +517,8 @@ if args.motion_root and not args.motion_cost:
     parser.error("--motion_root requires --motion_cost")
 if args.motion_envelope and not args.motion_root:
     parser.error("--motion_envelope requires --motion_root")
+if not 0.0 <= args.joint_limits < math.inf:
+    parser.error("--joint_limits must be finite and nonnegative")
 if not 0.0 <= args.motion_cost < math.inf or (args.motion_cost and args.frozen):
     parser.error("Motion cost must be finite, nonnegative and used only during training")
 if args.contact_regions and not (args.frozen and args.first_episode):

@@ -116,6 +116,7 @@ if [[ ${FOOT_TRANSFER:-0} == 1 ]]; then opts+=(--foot_transfer); fi
 if [[ ${TOWARD_EDGE:-0} == 1 ]]; then opts+=(--toward_edge); fi
 if [[ ${MOTION_FEEDBACK:-0} == 1 ]]; then opts+=(--motion_feedback); fi
 if [[ -n ${JOINT_TRACKER:-} ]]; then opts+=(--joint_tracker "$JOINT_TRACKER"); fi
+if [[ -n ${JOINT_LIMITS:-} ]]; then opts+=(--joint_limits "$JOINT_LIMITS"); fi
 if [[ -n ${STYLE_WEIGHT:-} ]]; then opts+=(--style "$STYLE_WEIGHT"); fi
 grace=10
 if [[ -n ${PROBE_DYNAMICS:-} ]]; then
