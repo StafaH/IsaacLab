@@ -292,6 +292,11 @@ parser.add_argument(
     "--supported_clearance", action="store_true", help="Accept loaded hand support for delayed foot lift credit"
 )
 parser.add_argument(
+    "--foot_transfer",
+    action="store_true",
+    help="Score ankle lift and upper foot load during one hand press",
+)
+parser.add_argument(
     "--ee_lost", type=float, default=0.0, help="Hand or foot height error that ends a tracking episode [m] (0: none)"
 )
 parser.add_argument("--tracker", action="store_true", help="Train a tracker: the policy observes the clip")
@@ -1750,6 +1755,8 @@ if args.foot_clearance or args.landing:
     best_landing = zeros(T, 2)
 support = None
 supported_clearance = None
+if args.foot_transfer and (not args.require_support or args.supported_clearance):
+    parser.error("Foot transfer requires hand order and replaces the standard clearance score on tall ascents")
 if args.supported_clearance:
     if not args.require_support or args.recovery_credit != "placement":
         parser.error("Supported clearance needs required support and delayed placement credit")
@@ -1764,7 +1771,7 @@ if args.support_climbs:
         arrays[mdp2.term_state("terminations.missed_support", "missed")].torch[:T] if args.require_support else None
     )
     match = ApproachMatch(paths.to(DEVICE), T) if args.match_approach else None
-    support = ClimbSupport(ledge_table, T, args.recovery_steps, missed, match)
+    support = ClimbSupport(ledge_table, T, args.recovery_steps, missed, match, transfer=args.foot_transfer)
 if args.recovery_steps:
     if args.recovery_steps < 0 or not args.progress:
         parser.error("--recovery_steps requires a positive delay and --progress")

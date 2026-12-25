@@ -91,6 +91,41 @@ def test_climb_budget_requires_the_same_hand_before_the_first_foot_and_resets_ea
     assert support.log()["eligible"] == 0
 
 
+def test_foot_transfer_requires_continuous_pressure_and_pays_once_per_leg():
+    support = ClimbSupport(torch.tensor([[0.0, 0, 0.5, 1, 0, 0.5]]), 1, delay=0, transfer=True)
+    links = torch.zeros(1, 4, 7)
+    links[..., 6] = 1
+    links[0, :2, :3] = torch.tensor([[0.0685, 0.187, 0.54], [0.0685, -0.187, 0.54]])
+
+    def step(height, load=70.0, foot=0.0, new=False):
+        links[0, 2, 2] = height
+        multiplier, gain = support.step(
+            torch.tensor([0]),
+            torch.zeros(1, 3),
+            links,
+            torch.tensor([[load, load, foot, 0.0]]),
+            torch.tensor([False]),
+            torch.tensor([new]),
+        )
+        assert multiplier.item() == 0
+        return gain.item()
+
+    assert sum(step(0.1) for _ in range(3)) == pytest.approx(4 / 3)
+    assert step(0.35) == pytest.approx(0.5 / 3)
+    assert step(0.1) == 0 and step(0.35) == 0
+    assert step(0.6, load=0.0) == 0
+    assert sum(step(0.6) for _ in range(3)) == 0
+    assert step(0.6, foot=100) == pytest.approx(1 / 3)
+    assert step(0.6, foot=100) == 0
+    assert step(0.1, new=True) > 0
+    for _ in range(2):
+        step(0.1)
+    assert step(0.6, foot=100) == pytest.approx(2 / 3)
+    log = support.log()
+    assert log["swing_fraction_sum"] == pytest.approx(1.5)
+    assert log["upper_loaded"] == 2
+
+
 def test_supported_clearance_only_restores_withheld_foot_credit_after_survival():
     from course_support import SupportedClearance
 

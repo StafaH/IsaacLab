@@ -234,6 +234,47 @@ class SupportedClearance:
         return {"survived": due, "restored": restored}
 
 
+class FootTransfer:
+    """Reward raising the leading ankle during an uninterrupted press, then loading the upper foot.
+
+    Sample ankle heights separately at the onset of each qualified hand interval. A
+    second press cannot claim the swing that happened in the gap. Repeated kicks
+    only earn improvements over the highest normalized swing on this ascent.
+    """
+
+    def __init__(self, count, device):
+        self.start = torch.zeros(count, 2, 2, device=device)
+        self.holding = torch.zeros(count, 2, device=device, dtype=torch.bool)
+        self.best = torch.zeros(count, device=device)
+        self.totals = torch.zeros(2, 2, device=device)
+
+    def step(self, height, rise, fresh, streak, pad, foot, assisted):
+        self.best.masked_fill_(fresh, 0)
+        self.holding &= ~fresh[:, None]
+        continuing = self.holding & pad
+        self.start.copy_(torch.where(self.holding[:, :, None], self.start, height[:, None]))
+        delta = (height[:, None] - self.start).amax(2) / rise[:, None].clamp_min(MIN_RISE)
+        swing = torch.where(continuing, delta.nan_to_num().clamp(0, 1), 0.0).amax(1)
+        gain = (swing - self.best).clamp_min(0)
+        self.best.copy_(torch.maximum(self.best, swing))
+        # The foot closes the window and clears both streaks on this sample.
+        landed = continuing.any(1) & foot
+        self.holding.copy_(streak >= SAMPLES)
+        increments = torch.stack((gain, landed.float()), dim=1)
+        if assisted is None:
+            self.totals[0] += increments.sum(0)
+        else:
+            self.totals[0] += (increments * ~assisted[:, None]).sum(0)
+            self.totals[1] += (increments * assisted[:, None]).sum(0)
+        return gain + landed.float()
+
+    def log(self, assisted):
+        row = self.totals[int(assisted)]
+        swing, landed = row.tolist()
+        row.zero_()
+        return {"swing_fraction_sum": swing, "upper_loaded": int(landed)}
+
+
 class ClimbSupport:
     """Split the existing two-foot clearance budget among reaching, loading and stepping.
 
@@ -241,10 +282,11 @@ class ClimbSupport:
     hand separately. Alternating impacts cannot complete one continuous contact.
     """
 
-    def __init__(self, table, count, delay, missed=None, match=None):
+    def __init__(self, table, count, delay, missed=None, match=None, transfer=False):
         self.table = table
         self.missed = missed
         self.match = match
+        self.transfer = FootTransfer(count, table.device) if transfer else None
         self.mounts = table.new_tensor(PAD_MOUNTS)
         self.foot = torch.zeros(count, device=table.device, dtype=torch.bool)
         self.active = torch.zeros_like(self.foot)
@@ -286,6 +328,10 @@ class ClimbSupport:
             state = approach_state(edge, points[:, :2], pelvis - origin, velocity)
             pushing = pad & (active & (open_hand | loaded))[:, None]
             gain = (4 / 3) * self.match.step(state, fresh, open_hand & ~loaded, pushing)
+        if self.transfer is not None:
+            # Replace the two independent foot bonuses on tall steps. Route this credit
+            # through the same survival delay as the hands, which support a bent torso.
+            gain += self.transfer.step(points[:, 2:, 2], edge[:, 5], fresh, self.streak, pad, foot, assisted) / 3
         if self.missed is not None:
             self.missed.copy_(~reset & (skipped | (self.foot & ~loaded)))
         events = torch.stack(
@@ -312,7 +358,8 @@ class ClimbSupport:
             self.pending.copy_(self.pending.roll(-1, dims=0))
             self.pending[-1].copy_(gain)
             gain = paid
-        return torch.where(active, loaded.float() / 3, 1.0), gain
+        multiplier = 0.0 if self.transfer is not None else loaded.float() / 3
+        return torch.where(active, multiplier, 1.0), gain
 
     def log(self, assisted=False):
         """Count new events within an interval. A leg can straddle two intervals."""
@@ -320,4 +367,6 @@ class ClimbSupport:
         totals = self.assisted if assisted else self.totals
         values = dict(zip(names, totals.long().tolist(), strict=True))
         totals.zero_()
+        if self.transfer is not None:
+            values.update(self.transfer.log(assisted))
         return values
