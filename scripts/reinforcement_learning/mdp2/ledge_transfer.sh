@@ -6,7 +6,7 @@
 
 # Train the reference-free actor and its residual tracker from random weights.
 # The input is the original G1 clip library with the six training walks from make_course_walks.py.
-# Usage: ledge_transfer.sh MOTIONS RUN_FOLDER source|arrivals SEED
+# Usage: ledge_transfer.sh MOTIONS RUN_FOLDER source|arrivals|shallow|depth SEED
 set -euo pipefail
 scripts=$(dirname "$0")
 source_dir=$(realpath "$1")
@@ -20,6 +20,7 @@ if [[ -e $out/actor.json || -e $out/actor.pt ]]; then
     exit 1
 fi
 export PARKOUR_TILE=24 PARKOUR_SIM_DT=0.0083333333 PARKOUR_DECIMATION=4 OPENBLAS_NUM_THREADS=1
+clips=22,23
 case "$mode" in
     source)
         export PARKOUR_MOTIONS=$source_dir
@@ -31,9 +32,15 @@ case "$mode" in
         variant=(--levels 0.7,0.8,0.9,1.0 --courses 2200,2201,2202,2203 --solid_boxes --segment 10
             --eval_envs 480 --ladder 0,4)
         ;;
-    *) echo "Use source or arrivals" >&2; exit 1 ;;
+    shallow|depth)
+        export PARKOUR_MOTIONS=$out/motions
+        uv run --no-sync python "$scripts/make_ledge_practice.py" "$source_dir" "$PARKOUR_MOTIONS" --variant "$mode"
+        clips+=,2222,2223
+        variant=(--levels 0.7,0.8,0.9,1.0 --solid_boxes --eval_envs 480 --ladder 0,4)
+        ;;
+    *) echo "Use source, arrivals, shallow or depth" >&2; exit 1 ;;
 esac
-uv run --no-sync python "$scripts/train_parkour_course.py" --clips 22,23 --goals up --actor full \
+uv run --no-sync python "$scripts/train_parkour_course.py" --clips "$clips" --goals up --actor full \
     --root_height world --share 0.6666666666666666 --schedule fixed --allocation uniform --seed "$seed" \
     --gains stiff --residual_rad 0.5 --damping 0.1 --ema 0.5 --unsafe 1 --unsafe_limit 300 --impact_limit 1500 \
     --contact_grace 10 --hard 1 --hands 5 --ee_lost 0.25 --joint_tracker learned --hidden 1024 512 256 \

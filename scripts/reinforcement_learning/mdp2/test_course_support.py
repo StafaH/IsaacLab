@@ -545,3 +545,20 @@ def test_ledge_mask_only_changes_the_climber_scan_behind_the_source_depth():
     torch.testing.assert_close(scan[:, 18:], torch.zeros(13, 3), atol=1e-6, rtol=0)
     assert (climb[0, 1:6] == -0.52).all()
     assert (walk == -0.52).all()
+
+
+def test_depth_intervention_keeps_rotated_approach_face_and_slab_fixed():
+    from make_ledge_practice import extend_platform
+
+    slab = {"centre": [0, 0, 0.05], "size": [4, 4, 0.1], "yaw": 0.0}
+    box = {"centre": [1, 2, 0.3], "size": [1.5, 0.8, 0.6], "yaw": np.pi / 2}
+    original = {"boxes": [slab, box]}
+    changed = extend_platform(original, [-0.5, 2], 2.4)
+    floor, new = changed["boxes"]
+    assert floor == slab and new["size"] == [1.5, 2.4, 0.6]
+    assert box["centre"] == [1, 2, 0.3] and box["size"] == [1.5, 0.8, 0.6]
+    np.testing.assert_allclose(new["centre"], [1.8, 2, 0.3])
+    poses = np.array([[-0.5, 2, 0.9, 0, 0, 0, 1], [1, 2, 1.4, 0, 0, 0, 1]])
+    np.testing.assert_allclose(ledges(changed, poses), ledges(original, poses), atol=1e-6)
+    with pytest.raises(ValueError, match="single face"):
+        extend_platform(original, [1, 2], 2.4)

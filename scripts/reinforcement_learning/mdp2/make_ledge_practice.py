@@ -10,6 +10,7 @@ tracking reference. The short walking window around the reset supplies the incom
 """
 
 import argparse
+import copy
 import json
 from pathlib import Path
 
@@ -66,8 +67,28 @@ def ledge_task(approach, standing, rise, depth, width):
     return rows, {"fps": 30.0, "frames": len(rows), "boxes": boxes, "course": course}
 
 
-def prepare(source: Path, folder: Path):
-    """Pair each demonstration height with four walking arrivals. Reserve the other walks for evaluation."""
+def extend_platform(layout, start_xy, depth):
+    """Extend only the far face of a single box, retaining the original hand placement and approach."""
+    result = copy.deepcopy(layout)
+    (box,) = [item for item in result["boxes"] if min(item["size"][:2]) < 3.0]
+    c, s = np.cos(box["yaw"]), np.sin(box["yaw"])
+    axes = np.array([[c, -s], [s, c]])
+    local = (np.asarray(start_xy) - box["centre"][:2]) @ axes
+    outside = np.abs(local) > np.array(box["size"][:2]) / 2
+    if outside.sum() != 1:
+        raise ValueError("Expected a start opposite a single face")
+    axis = int(outside.argmax())
+    extension = depth - box["size"][axis]
+    if extension < 0:
+        raise ValueError("The new platform cannot be shorter than the source")
+    delta = -0.5 * extension * np.sign(local[axis]) * axes[:, axis]
+    box["centre"][:2] = (np.array(box["centre"][:2]) + delta).tolist()
+    box["size"][axis] = depth
+    return result
+
+
+def prepare(source: Path, folder: Path, variant="arrivals"):
+    """Prepare moving goal starts or matched depth interventions on the two original motion clips."""
     folder.mkdir(parents=True, exist_ok=True)
     # The default G1 configuration indexes the base library at import time.
     for path in source.glob("climb_*_z*"):
@@ -77,6 +98,19 @@ def prepare(source: Path, folder: Path):
                 continue
             target.symlink_to(path.resolve(strict=True))
     for level in LEVELS:
+        if variant in ("shallow", "depth"):
+            # Both arms duplicate each training task, so the sampler sees identical IDs and probabilities.
+            # Only depth changes. Use the original reference frames for both surfaces.
+            for clip in (22, 23):
+                stem = f"climb_{clip}_z{level}"
+                duplicate = f"climb_{2200 + clip}_z{level}"
+                data = json.loads((source / f"{stem}.json").read_text())
+                if variant == "depth":
+                    xy = np.loadtxt(source / f"{stem}.csv", delimiter=",", max_rows=1)[:2]
+                    data = extend_platform(data, xy, 2.4)
+                (folder / f"{duplicate}.csv").write_bytes((source / f"{stem}.csv").read_bytes())
+                (folder / f"{duplicate}.json").write_text(json.dumps(data, indent=2) + "\n")
+            continue
         metadata = json.loads((source / f"climb_22_z{level}.json").read_text())
         tops = [box["size"][2] for box in metadata["boxes"]]
         rise = max(tops) - min(tops)
@@ -98,5 +132,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("folder", type=Path)
+    parser.add_argument("--variant", choices=("arrivals", "shallow", "depth"), default="arrivals")
     args = parser.parse_args()
-    prepare(args.source, args.folder)
+    prepare(args.source, args.folder, args.variant)
