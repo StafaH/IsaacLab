@@ -457,7 +457,7 @@ if args.practice_rule in practice.GAP_RULES and not (
 if args.motion_feedback and (not args.practice_rule or args.distill or args.tracker or args.action_scale <= 0):
     parser.error("Motion feedback requires paired practice with a positive action scale and no external targets")
 if args.joint_tracker and (
-    (not args.practice_rule and (args.courses or args.actor != "full" or args.allocation != "uniform"))
+    (not args.practice_rule and (args.actor != "full" or args.allocation != "uniform"))
     or args.load
     or args.teacher
     or args.replay_allocation
@@ -473,7 +473,9 @@ if args.joint_tracker and (
     or (round(args.num_envs * args.share) // 2 * args.steps) % args.minibatches
     or (args.num_envs * args.steps) % args.minibatches
 ):
-    parser.error("Use fixed from-scratch paired practice or a single-box control with divisible tracking minibatches")
+    parser.error(
+        "Use fixed from-scratch paired practice or single-obstacle training with divisible tracking minibatches"
+    )
 if args.practice_rule and (
     not args.full_courses
     or not args.course_offsets
@@ -845,6 +847,8 @@ down_windows = {
 tracking_starts = torch.zeros(len(root_pose), device=DEVICE, dtype=torch.long)
 stride = torch.tensor(strides, device=DEVICE)
 WAYPOINTS = ((tasks[:, 2] - tasks[:, 1]) // stride.clamp(min=1)).clamp(min=1)
+if args.joint_tracker and not args.practice_rule and ((stride > 0) & (WAYPOINTS > 1)).any():
+    parser.error("Standalone joint tracking accepts only single-obstacle goals")
 # The waypoints a world on a course heads for from each rung: rung r starts on waypoint r, the last on the first.
 first_waypoint = torch.arange(RUNGS, device=DEVICE) % (RUNGS - 1)
 SEGMENTS = (WAYPOINTS[:, None] - torch.minimum(first_waypoint[None], WAYPOINTS[:, None] - 1)).float()

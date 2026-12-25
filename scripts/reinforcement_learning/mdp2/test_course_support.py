@@ -34,6 +34,30 @@ def test_source_attempt_excludes_reset_pose_and_later_success():
         first_attempt(done[:1], goal[:1])
 
 
+def test_walking_arrival_preserves_speed_and_measures_the_actual_step():
+    from make_ledge_practice import approach_window, ledge_task
+
+    walk = np.zeros((11, 36))
+    walk[:, 5:7] = np.sqrt(0.5)
+    walk[:, 1] = 2 + np.arange(len(walk)) / 30
+    walk[:, 2] = 0.84
+    walk[:, 7] = np.arange(len(walk))
+    original = walk.copy()
+    approach = approach_window(walk, 5, 1.25)
+    np.testing.assert_allclose(approach[2, :3], [-1.25, 0, 0.84])
+    np.testing.assert_allclose(np.diff(approach[:, :2], axis=0) * 30, np.tile([1, 0], (4, 1)), atol=1e-12)
+    np.testing.assert_array_equal(approach[:, 7:], original[3:8, 7:])
+    np.testing.assert_array_equal(walk, original)
+    rows, scene = ledge_task(approach, walk[5], 0.52, 1.8, 1.4)
+    route = scene["course"]
+    poses = rows[route["first"] :: route["stride"]]
+    assert scene["frames"] == len(rows) and len(poses) == route["waypoints"] == 2
+    np.testing.assert_allclose(ledges(scene, poses)[1], [0, 0, 0.594, 1, 0, 0.52], atol=1e-6)
+    np.testing.assert_allclose(poses[1, :3], [0.45, 0, 0.594 + 0.84])
+    with pytest.raises(ValueError, match="five finite"):
+        approach_window(walk, 10, 1.25)
+
+
 def test_ledges_are_measured_from_supporting_faces_after_a_turn():
     layout = {
         "boxes": [
