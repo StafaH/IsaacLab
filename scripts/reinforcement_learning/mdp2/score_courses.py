@@ -149,7 +149,7 @@ def score(path: Path, first: int, size: int, *, fine=False):
         f" layouts with a finish {(hits.sum(axis=1) > 0).sum()}/{size},"
         f" counts by layout {hits.sum(axis=1).tolist()}{stable}"
     )
-    if first in (8200, 8300, 8700, 8800, 9400, 9600, 9700, 30200, 30300) and "ends" in data:
+    if first in (8200, 8300, 8700, 8800, 9400, 9600, 9700, 30200, 30300, 32200) and "ends" in data:
         describe_mixed(data, [data["tasks"].index(t) for t in tasks], hits.sum(1), 2 * expected)
     return data["tasks"], data["seen"], args, rates
 
@@ -328,6 +328,7 @@ if __name__ == "__main__":
         "--paired_routes", action="store_true", help="Reserved paired-practice courses and landing goals"
     )
     split.add_argument("--replication", action="store_true")
+    split.add_argument("--ledge_test", action="store_true", help="Independent lines, towers and mixed ledge courses")
     split.add_argument("--confirmation", action="store_true", help="Use the second set of 48 layouts")
     split.add_argument("--unified", action="store_true", help="Use the new one-stage confirmation split")
     split.add_argument("--walk_test", action="store_true", help="Walking allocation follow-up on lines and towers")
@@ -375,6 +376,9 @@ if __name__ == "__main__":
     if options.paired_routes:
         count = 24
         families = (("Lines", 30000), ("Towers", 30100), ("Mixed", 30200), ("Mixed with nearer targets", 30300))
+    if options.ledge_test:
+        count = 24
+        families = (("Lines", 32000), ("Towers", 32100), ("Mixed", 32200))
     if options.mixed:
         families, count = (("Mixed", 8200),), 24
     if options.mixed_test:

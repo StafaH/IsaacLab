@@ -37,6 +37,11 @@ elif [[ ${REPLICATION:-0} == paired_routes ]]; then
     version=paired_routes seed=216 worlds=6208 split=--paired_routes iterations=480
     sets=lines:30000-30023,towers:30100-30123,mixed:30200-30223,mixed_near@0.52+100:30200-30223
     courses=$(seq -s, 30000 30023),$(seq -s, 30100 30123),$(seq -s, 30200 30223),$(seq -s, 30300 30323)
+elif [[ ${REPLICATION:-0} == ledge_test ]]; then
+    # Fresh lines, towers and mixed courses for the tall ledge study. Use 32 copies of each start per layout.
+    version=ledge_test seed=218 worlds=4672 split=--ledge_test iterations=480
+    sets=lines:32000-32023,towers:32100-32123,mixed:32200-32223
+    courses=$(seq -s, 32000 32023),$(seq -s, 32100 32123),$(seq -s, 32200 32223)
 elif [[ ${REPLICATION:-0} == walk_test ]]; then
     # Independent layouts for the walking allocation intervention.
     version=walk_test seed=213 worlds=3136 split=--walk_test
@@ -120,6 +125,7 @@ if [[ $2 == prepare ]]; then
 fi
 : "${PARKOUR_ROBOT_USD:?}"
 if [[ -n ${COURSE_TRACE:-} ]]; then audit+=(--course_trace "$COURSE_TRACE"); fi
+if [[ -n ${TRACE_REPLICAS:-} ]]; then audit+=(--trace_replicas "$TRACE_REPLICAS"); fi
 if [[ ${SUPPORT_AUDIT:-0} == 1 ]]; then audit+=(--support_audit); fi
 if [[ ${CONTACT_REGIONS:-0} == 1 ]]; then audit+=(--contact_regions); fi
 if [[ ${SOLID_BOXES:-0} == 1 ]]; then audit+=(--solid_boxes); fi
