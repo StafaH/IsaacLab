@@ -30,10 +30,12 @@ def heading_command(delta, heading, height, turn):
 class LedgeRelay:
     """Select a controller per evaluation world, optionally braking on entry or standing before release."""
 
-    def __init__(self, count, device, columns, *, command, brake, stand, mask):
+    def __init__(self, count, device, columns, *, command, brake, stand, mask, arrival_radius=None):
         self.columns = columns
         self.command, self.brake, self.stand, self.mask = command, brake, stand, mask
         self.active = torch.zeros(count, dtype=torch.bool, device=device)
+        self.arrival_radius = arrival_radius
+        self.waiting = torch.zeros(count, device=device)
         self.frame = torch.zeros(count, device=device)
         self.edge = torch.zeros(count, 6, device=device)
         self.dwell = torch.zeros(count, device=device)
@@ -84,9 +86,17 @@ class LedgeRelay:
         if self.brake:
             speed = (velocity[:, :2] * normal).sum(1)
             arrived = ((distance < 1.18) & (speed < 0.45)) | (distance < 0.75)
+            approach = delta - 1.05 * normal
+            if self.arrival_radius is not None:
+                # The walker can settle inside its goal radius without reaching the switch plane.
+                near = torch.linalg.vector_norm(approach, dim=1) < self.arrival_radius
+                slow = torch.linalg.vector_norm(velocity[:, :2], dim=1) < 0.45
+                waiting = near & slow & tall & ~fresh & (frame == self.frame)
+                self.waiting.copy_(torch.where(waiting, self.waiting + 1, 0.0))
+                arrived |= self.waiting >= 6
             enter = arrived | (live & (frame == self.frame))
             walk = obs.clone()
-            walk[:, goal] = heading_command(delta - 1.05 * normal, heading, lower + 0.78, turn + 0.17)
+            walk[:, goal] = heading_command(approach, heading, lower + 0.78, turn + 0.17)
             walk[:, -3:] = 0.0
 
         self.frame.copy_(frame)

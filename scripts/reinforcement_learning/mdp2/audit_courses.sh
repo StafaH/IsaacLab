@@ -137,6 +137,7 @@ if [[ ${ROUTE_PREVIEW:-0} == 1 ]]; then audit+=(--route_preview); fi
 if [[ -n ${LEDGE_ACTOR:-} ]]; then
     audit+=(--ledge_actor "$LEDGE_ACTOR" --ledge_command "${LEDGE_COMMAND:-course}")
     if [[ ${LEDGE_BRAKE:-0} == 1 ]]; then audit+=(--ledge_brake); fi
+    if [[ ${LEDGE_ARRIVAL:-0} == 1 ]]; then audit+=(--ledge_arrival); fi
     if [[ ${LEDGE_STAND:-0} == 1 ]]; then audit+=(--ledge_stand); fi
     if [[ ${LEDGE_MASK:-0} == 1 ]]; then audit+=(--ledge_mask); fi
 fi

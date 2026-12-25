@@ -446,6 +446,9 @@ parser.add_argument("--landing_clips", default="", help="Practice exits from ali
 parser.add_argument("--ledge_actor", help="Frozen single-obstacle policy for a privileged two-controller audit")
 parser.add_argument("--ledge_command", choices=("course", "forward", "turn"), default="course")
 parser.add_argument("--ledge_brake", action="store_true", help="Request a slower entry before a tall climb")
+parser.add_argument(
+    "--ledge_arrival", action="store_true", help="Also switch after six slow frames at the approach goal"
+)
 parser.add_argument("--ledge_stand", action="store_true", help="Keep the climber until six upright frames")
 parser.add_argument("--ledge_mask", action="store_true", help="Diagnostic only. Hide terrain beyond the source depth")
 parser.add_argument("--finisher", help="Frozen balance policy to blend in after upright arrival at the final target")
@@ -581,6 +584,8 @@ if args.ledge_actor:
         parser.error("Use the ledge relay without other controller switches or probes")
 elif args.ledge_brake or args.ledge_stand or args.ledge_mask or args.ledge_command != "course":
     parser.error("Ledge command interventions require --ledge_actor")
+if args.ledge_arrival and not (args.ledge_brake and args.radius > 0):
+    parser.error("--ledge_arrival requires --ledge_brake and a positive goal radius")
 if args.finisher and args.climber:
     parser.error("Select one handoff mode")
 if (args.climber or args.finisher) and (
@@ -1932,6 +1937,7 @@ if args.ledge_actor:
         {item.name: item.columns for item in env.mdp.spec().observations["policy"]},
         command=args.ledge_command,
         brake=args.ledge_brake,
+        arrival_radius=args.radius if args.ledge_arrival else None,
         stand=args.ledge_stand,
         mask=args.ledge_mask,
     )

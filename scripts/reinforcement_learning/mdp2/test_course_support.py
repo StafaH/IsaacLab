@@ -563,6 +563,30 @@ def test_ledge_relay_retains_the_previous_command_during_stand_and_clears_on_res
     assert (obs == 1).all()
 
 
+def test_settled_approach_uses_the_walkers_radius_without_carrying_dwell_across_resets():
+    relay = LedgeRelay(
+        4,
+        "cpu",
+        {"root_height": slice(0, 1), "goal": slice(1, 6)},
+        command="turn",
+        brake=True,
+        stand=True,
+        mask=False,
+        arrival_radius=0.30,
+    )
+    obs = torch.ones(4, 9)
+    root = torch.tensor([[0.0, 0.0, 0.84, 0.0, 0.0, 0.0, 1.0]]).repeat(4, 1)
+    edge = torch.tensor([[1.27, 0.0, 0.59, 1.0, 0.0, 0.52]]).repeat(4, 1)
+    edge[1, 1] = 0.25
+    velocity = torch.zeros(4, 3)
+    velocity[2, 1] = 0.5
+    fresh = torch.zeros(4, dtype=torch.bool)
+    for step in range(7):
+        fresh[3] = step == 4
+        active, *_ = relay.inputs(obs, root, velocity, torch.ones(4), edge, fresh)
+        assert active.tolist() == [step == 6, False, False, False]
+
+
 def test_ledge_mask_only_changes_the_climber_scan_behind_the_source_depth():
     columns = {"root_height": slice(0, 1), "goal": slice(1, 6), "height_scan": slice(6, 279)}
     relay = LedgeRelay(1, "cpu", columns, command="course", brake=False, stand=False, mask=True)
