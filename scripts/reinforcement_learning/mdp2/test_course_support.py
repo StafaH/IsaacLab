@@ -19,6 +19,7 @@ from course_support import (
     approach_state,
     ledges,
     placements,
+    progress_to_edge,
 )
 from score_hand_support import first_attempt, measure_leg, ordered_support
 
@@ -136,6 +137,39 @@ def test_foot_transfer_requires_continuous_pressure_and_pays_once_per_leg():
     log = support.log()
     assert log["swing_fraction_sum"] == pytest.approx(1.5)
     assert log["upper_loaded"] == 2
+
+
+def test_forward_progress_and_lift_must_belong_to_one_ankle_and_one_frame():
+    initial = torch.tensor([[-0.5, -0.4], [-0.5, 0.0], [-0.5, 0.1]])
+    forward = torch.tensor([[-0.7, 0.0], [-0.2, -0.1], [0.1, 0.1]])
+    lift = torch.tensor([[1.0, 0.0], [0.8, 1.0], [0.8, 1.2]])
+    expected = torch.tensor([[0.0, 0.0], [0.6, 0.0], [0.8, 1.0]])
+    torch.testing.assert_close(progress_to_edge(forward, initial, lift), expected)
+
+
+def test_foot_approach_follows_ledge_normal_and_restarts_with_hand_support():
+    # The ledge points along +Y. A large side kick toward +X makes no progress.
+    table = torch.tensor([[2.0, 0.5, 0.5, 0.0, 1.0, 0.5]])
+    support = ClimbSupport(table, 1, delay=0, transfer=True, toward_edge=True)
+    links = torch.zeros(1, 4, 7)
+    links[..., 6] = 1
+    links[0, :2, :3] = torch.tensor([[1.7685, 0.607, 0.54], [2.1485, 0.613, 0.54]])
+    still = torch.tensor([False])
+
+    def step(y, z, load=75.0):
+        links[0, 2, :3] = torch.tensor([2.4, y, z])
+        force = torch.tensor([[load, load, 0.0, 0.0]])
+        return support.step(torch.tensor([0]), torch.zeros(1, 3), links, force, still, still)[1].item()
+
+    for _ in range(3):
+        step(0.0, 0.1)
+    assert step(-0.25, 0.6) == 0
+    assert step(0.25, 0.1) == 0
+    assert step(0.25, 0.6) == pytest.approx(0.5 / 3)
+    assert step(0.5, 0.6, 0.0) == 0
+    for _ in range(3):
+        assert step(0.5, 0.6) == 0
+    assert step(0.51, 0.61) == 0
 
 
 def test_supported_clearance_only_restores_withheld_foot_credit_after_survival():

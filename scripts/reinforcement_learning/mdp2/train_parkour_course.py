@@ -383,6 +383,7 @@ parser.add_argument(
 )
 parser.add_argument("--stop_practice", action="store_true", help="End half of short course practice at the next goal")
 parser.add_argument("--practice_support", action="store_true", help="Enforce hand support in paired trial scoring")
+parser.add_argument("--toward_edge", action="store_true", help="Require simultaneous lift and approach by one foot")
 parser.add_argument(
     "--practice_rule",
     choices=["verified", "shuffled", "uniform", "deficit"],
@@ -1817,6 +1818,8 @@ if args.foot_clearance or args.landing:
     best_landing = zeros(T, 2)
 support = None
 supported_clearance = None
+if args.toward_edge and not args.foot_transfer:
+    parser.error("--toward_edge requires hand-supported foot transfer")
 if args.foot_transfer and (not args.require_support or args.supported_clearance):
     parser.error("Foot transfer requires hand order and replaces the standard clearance score on tall ascents")
 if args.supported_clearance:
@@ -1833,7 +1836,9 @@ if args.support_climbs:
         arrays[mdp2.term_state("terminations.missed_support", "missed")].torch[:T] if args.require_support else None
     )
     match = ApproachMatch(paths.to(DEVICE), T) if args.match_approach else None
-    support = ClimbSupport(ledge_table, T, args.recovery_steps, missed, match, transfer=args.foot_transfer)
+    support = ClimbSupport(
+        ledge_table, T, args.recovery_steps, missed, match, transfer=args.foot_transfer, toward_edge=args.toward_edge
+    )
     if args.practice_support:
         paired.support = TrialSupport(ledge_table, paired_rows.stop - paired_rows.start)
     if split is not None and approaches is not None:

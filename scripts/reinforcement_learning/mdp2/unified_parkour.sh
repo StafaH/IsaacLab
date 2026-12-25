@@ -112,6 +112,7 @@ if [[ ${MATCH_APPROACH:-0} == 1 ]]; then opts+=(--match_approach); fi
 if [[ ${LIFT_STARTS:-0} == 1 ]]; then opts+=(--lift_starts); fi
 if [[ ${SUPPORTED_CLEARANCE:-0} == 1 ]]; then opts+=(--supported_clearance); fi
 if [[ ${FOOT_TRANSFER:-0} == 1 ]]; then opts+=(--foot_transfer); fi
+if [[ ${TOWARD_EDGE:-0} == 1 ]]; then opts+=(--toward_edge); fi
 if [[ ${MOTION_FEEDBACK:-0} == 1 ]]; then opts+=(--motion_feedback); fi
 if [[ -n ${JOINT_TRACKER:-} ]]; then opts+=(--joint_tracker "$JOINT_TRACKER"); fi
 if [[ -n ${STYLE_WEIGHT:-} ]]; then opts+=(--style "$STYLE_WEIGHT"); fi

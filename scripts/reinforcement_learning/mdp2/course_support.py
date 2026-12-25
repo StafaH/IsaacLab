@@ -321,26 +321,46 @@ class SupportedClearance:
         return {"survived": due, "restored": restored}
 
 
+def progress_to_edge(forward, initial, lift):
+    """Match upward and forward progress on the same ankle in the same frame.
+
+    A kick behind the robot can clear the lip vertically. A shuffle on the lower
+    level can reach it horizontally. Count only the smaller fraction per ankle.
+    An ankle already above the platform footprint must stay over it to earn lift.
+    """
+    distance = (-initial).clamp_min(1.0e-6)
+    advance = torch.where(initial < 0, (forward - initial) / distance, (forward >= 0).float())
+    return torch.minimum(lift, advance).clamp(0, 1)
+
+
 class FootTransfer:
-    """Reward raising the leading ankle during an uninterrupted press, then loading the upper foot.
+    """Reward bringing an ankle up during an uninterrupted press, then loading the upper foot.
 
     Sample ankle heights separately at the onset of each qualified hand interval. A
     second press cannot claim the swing that happened in the gap. Repeated kicks
     only earn improvements over the highest normalized swing on this ascent.
     """
 
-    def __init__(self, count, device):
+    def __init__(self, count, device, toward_edge=False):
         self.start = torch.zeros(count, 2, 2, device=device)
+        self.forward = torch.zeros_like(self.start) if toward_edge else None
         self.holding = torch.zeros(count, 2, device=device, dtype=torch.bool)
         self.best = torch.zeros(count, device=device)
         self.totals = torch.zeros(2, 2, device=device)
 
-    def step(self, height, rise, fresh, streak, pad, foot, assisted):
+    def step(self, ankles, edge, fresh, streak, pad, foot, assisted):
+        height, rise = ankles[:, :, 2], edge[:, 5]
         self.best.masked_fill_(fresh, 0)
         self.holding &= ~fresh[:, None]
         continuing = self.holding & pad
         self.start.copy_(torch.where(self.holding[:, :, None], self.start, height[:, None]))
-        delta = (height[:, None] - self.start).amax(2) / rise[:, None].clamp_min(MIN_RISE)
+        delta = (height[:, None] - self.start) / rise[:, None, None].clamp_min(MIN_RISE)
+        if self.forward is not None:
+            offset = ankles[:, :, :2] - edge[:, None, :2]
+            forward = (offset * edge[:, None, 3:5]).sum(2)
+            self.forward.copy_(torch.where(self.holding[:, :, None], self.forward, forward[:, None]))
+            delta = progress_to_edge(forward[:, None], self.forward, delta)
+        delta = delta.amax(2)
         swing = torch.where(continuing, delta.nan_to_num().clamp(0, 1), 0.0).amax(1)
         gain = (swing - self.best).clamp_min(0)
         self.best.copy_(torch.maximum(self.best, swing))
@@ -369,11 +389,11 @@ class ClimbSupport:
     hand separately. Alternating impacts cannot complete one continuous contact.
     """
 
-    def __init__(self, table, count, delay, missed=None, match=None, transfer=False):
+    def __init__(self, table, count, delay, missed=None, match=None, transfer=False, toward_edge=False):
         self.table = table
         self.missed = missed
         self.match = match
-        self.transfer = FootTransfer(count, table.device) if transfer else None
+        self.transfer = FootTransfer(count, table.device, toward_edge) if transfer else None
         self.mounts = table.new_tensor(PAD_MOUNTS)
         self.foot = torch.zeros(count, device=table.device, dtype=torch.bool)
         self.active = torch.zeros_like(self.foot)
@@ -418,7 +438,7 @@ class ClimbSupport:
         if self.transfer is not None:
             # Replace the two independent foot bonuses on tall steps. Route this credit
             # through the same survival delay as the hands, which support a bent torso.
-            gain += self.transfer.step(points[:, 2:, 2], edge[:, 5], fresh, self.streak, pad, foot, assisted) / 3
+            gain += self.transfer.step(points[:, 2:], edge, fresh, self.streak, pad, foot, assisted) / 3
         if self.missed is not None:
             self.missed.copy_(~reset & (skipped | (self.foot & ~loaded)))
         events = torch.stack(
