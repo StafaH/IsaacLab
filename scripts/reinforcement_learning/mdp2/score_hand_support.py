@@ -20,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 from course_support import CONTACT_LINKS, LOAD, MIN_RISE, PAD_RADIUS, SAMPLES, SupportHistory, ledges
+from make_ledge_practice import approach_face
 from parkour_clips import link_poses
 
 
@@ -142,10 +143,17 @@ def first_attempt(done, completed):
     return end, bool(completed[end])
 
 
+def source_edge(layout, start_xy):
+    """Use the actual top face, even when neither hand in the demonstration touches the platform."""
+    box, axis, inward = approach_face(layout, start_xy)
+    lip = np.array(box["centre"][:2]) - 0.5 * box["size"][axis] * inward
+    top = box["centre"][2] + box["size"][2] / 2
+    slab = max((b["centre"][2] + b["size"][2] / 2 for b in layout["boxes"] if b is not box), default=0.0)
+    return np.array([*lip, top, *inward, top - slab])
+
+
 def source_clips(path, motions, usd):
     """Reconstruct ordered support in single-obstacle trials at the source clip's own height."""
-    from course_starts import library
-
     from pxr import Usd
 
     from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
@@ -155,9 +163,16 @@ def source_clips(path, motions, usd):
     data = np.load(path)
     if "normal_z" not in data or "goal_completed" not in data or not np.isclose(data["step_dt"], 1 / 30):
         raise ValueError("Expected a 30 Hz --trace with signed normal forces and goal outcomes")
-    names, tasks = data["task_names"].tolist(), data["tasks"]
-    sources, _ = library(motions, usd, names, tasks, [True] * len(names))
-    edges = {i: np.array([x, y, z, np.cos(angle), np.sin(angle), rise]) for i, _, _, x, y, z, angle, rise, _ in sources}
+    names = data["task_names"].tolist()
+    edges = {}
+    for index, name in enumerate(names):
+        clip, level, kind = name.split()
+        if kind != "up":
+            continue
+        path = Path(motions) / f"{clip}_{level}"
+        layout = json.loads(Path(f"{path}.json").read_text())
+        start_xy = np.loadtxt(f"{path}.csv", delimiter=",", max_rows=1)[:2]
+        edges[index] = source_edge(layout, start_xy)
     links = [data["contact_names"].tolist().index(name) for name in CONTACT_LINKS]
     joints = [data["joint_names"].tolist().index(name) for name in CSV_JOINTS]
     root, q, loads = data["root"], data["joint_pos"], data["normal_z"]
@@ -179,7 +194,7 @@ def source_clips(path, motions, usd):
         outcome = measure_leg(edges[task], positions, force, state[:, 2])
         rows.append({"id": i, "task": names[task], "rung": int(rung), "n": end, "success": success, **outcome})
     if not rows:
-        raise ValueError("No nominal or displaced starts on a source ascent with demonstrated hand placement")
+        raise ValueError("No nominal or displaced starts on a source ascent")
     return rows
 
 

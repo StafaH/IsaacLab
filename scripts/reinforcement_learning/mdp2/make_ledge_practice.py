@@ -67,10 +67,9 @@ def ledge_task(approach, standing, rise, depth, width):
     return rows, {"fps": 30.0, "frames": len(rows), "boxes": boxes, "course": course}
 
 
-def extend_platform(layout, start_xy, depth):
-    """Extend only the far face of a single box, retaining the original hand placement and approach."""
-    result = copy.deepcopy(layout)
-    (box,) = [item for item in result["boxes"] if min(item["size"][:2]) < 3.0]
+def approach_face(layout, start_xy):
+    """Identify a single-box approach from the initial root position without conditioning on hand placement."""
+    (box,) = [item for item in layout["boxes"] if min(item["size"][:2]) < 3.0]
     c, s = np.cos(box["yaw"]), np.sin(box["yaw"])
     axes = np.array([[c, -s], [s, c]])
     local = (np.asarray(start_xy) - box["centre"][:2]) @ axes
@@ -78,10 +77,17 @@ def extend_platform(layout, start_xy, depth):
     if outside.sum() != 1:
         raise ValueError("Expected a start opposite a single face")
     axis = int(outside.argmax())
+    return box, axis, -np.sign(local[axis]) * axes[:, axis]
+
+
+def extend_platform(layout, start_xy, depth):
+    """Extend only the far face of a single box, retaining the original hand placement and approach."""
+    result = copy.deepcopy(layout)
+    box, axis, normal = approach_face(result, start_xy)
     extension = depth - box["size"][axis]
     if extension < 0:
         raise ValueError("The new platform cannot be shorter than the source")
-    delta = -0.5 * extension * np.sign(local[axis]) * axes[:, axis]
+    delta = 0.5 * extension * normal
     box["centre"][:2] = (np.array(box["centre"][:2]) + delta).tolist()
     box["size"][axis] = depth
     return result

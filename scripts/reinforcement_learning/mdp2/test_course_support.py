@@ -22,7 +22,7 @@ from course_support import (
     placements,
     progress_to_edge,
 )
-from score_hand_support import first_attempt, measure_leg, ordered_support
+from score_hand_support import first_attempt, measure_leg, ordered_support, source_edge
 
 
 def test_source_attempt_excludes_reset_pose_and_later_success():
@@ -562,3 +562,17 @@ def test_depth_intervention_keeps_rotated_approach_face_and_slab_fixed():
     np.testing.assert_allclose(ledges(changed, poses), ledges(original, poses), atol=1e-6)
     with pytest.raises(ValueError, match="single face"):
         extend_platform(original, [1, 2], 2.4)
+
+
+def test_source_scoring_does_not_depend_on_demonstrated_hand_contact():
+    layout = {
+        "boxes": [
+            {"centre": [0, 0, 0.03], "size": [4, 4, 0.06], "yaw": 0},
+            {"centre": [0, 1, 0.255], "size": [1.6, 0.8, 0.51], "yaw": 0},
+        ]
+    }
+    edge = source_edge(layout, [0, -1])
+    np.testing.assert_allclose(edge, [0, 0.6, 0.51, 0, 1, 0.45])
+    np.testing.assert_allclose(source_edge(layout, [0, 2]), [0, 1.4, 0.51, 0, -1, 0.45])
+    result = measure_leg(edge, np.zeros((5, 4, 3)), np.zeros((5, 4)), np.zeros(5))
+    assert not result["supported"] and not result["bilateral"]
