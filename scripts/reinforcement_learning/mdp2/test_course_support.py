@@ -34,6 +34,18 @@ def test_source_attempt_excludes_reset_pose_and_later_success():
         first_attempt(done[:1], goal[:1])
 
 
+def test_arrival_frame_rejects_backpedaling_at_the_requested_speed():
+    from make_ledge_practice import arrival_frame
+
+    walk = np.zeros((17, 36))
+    walk[:, 5:7] = np.sqrt(0.5)
+    walk[:, 1] = np.abs(np.arange(len(walk)) - 8) / 30
+    assert arrival_frame(walk, 1.0) > 8
+    walk[:, 1] = -np.arange(len(walk)) / 30
+    with pytest.raises(ValueError, match="No forward"):
+        arrival_frame(walk, 1.0)
+
+
 def test_walking_arrival_preserves_speed_and_measures_the_actual_step():
     from make_ledge_practice import approach_window, ledge_task
 

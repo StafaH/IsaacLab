@@ -21,6 +21,18 @@ FLOOR = 0.074
 STRIDE = 5
 
 
+def arrival_frame(walk, speed):
+    """Choose an actual forward stride near the desired speed, using the local pelvis heading."""
+    heading = Rotation.from_quat(walk[2:-2, 3:7]).apply([1, 0, 0])[:, :2]
+    heading /= np.maximum(np.linalg.norm(heading, axis=1, keepdims=True), 1e-8)
+    velocity = (walk[3:-1, :2] - walk[1:-3, :2]) * 15.0
+    error = np.linalg.norm(velocity - speed * heading, axis=1)
+    forward = (velocity * heading).sum(axis=1) > 0
+    if not forward.any():
+        raise ValueError("No forward walking stride in this recording")
+    return 2 + np.argmin(np.where(forward, error, np.inf))
+
+
 def approach_window(walk, frame, distance):
     """Place the middle sample on the approach axis facing the obstacle. Rotate all five poses together."""
     poses = walk[frame - 2 : frame + 3].copy()
@@ -74,7 +86,8 @@ def prepare(source: Path, folder: Path):
         top[2] -= max(box["size"][2] for box in layout["boxes"])
         for index, depth in enumerate((0.8, 1.2, 1.8, 2.4)):
             walk = np.loadtxt(source / f"climb_{1300 + index}_z0.8.csv", delimiter=",")
-            arrival = approach_window(walk, 60, 1.25)
+            speed = (0.75, 0.45, 1.15, 0.6)[index]
+            arrival = approach_window(walk, arrival_frame(walk, speed), 1.25)
             rows, data = ledge_task(arrival, top, rise, depth, 1.8)
             stem = f"climb_{2200 + index}_z{level}"
             np.savetxt(folder / f"{stem}.csv", rows, delimiter=",", fmt="%.7f")
