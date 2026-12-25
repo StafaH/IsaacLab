@@ -10,6 +10,8 @@ Pass the evaluation motion folder, G1 rubber USD and one or more COURSE_TRACE fi
 One row per attempted tall ascent, including falls, is returned for each first-replica
 trajectory. A hand must press down on the destination surface before a foot loads it.
 A trace of force magnitudes alone cannot establish the direction of support.
+Use --source_clips with a single-box --trace to check the original motion tasks at
+nominal and displaced starts. A source tracker has a reference input throughout.
 """
 
 import argparse
@@ -117,17 +119,10 @@ def all_starts(path, motions):
     return rows
 
 
-def check_trace(path, motions, robot):
-    """Reconstruct wrist pads from the asset and poses, independently of the training reward history."""
+def pad_mounts(robot):
+    """Read the two pad offsets from the same G1 asset used to generate the trace."""
     from pxr import UsdGeom
 
-    from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
-
-    data = np.load(path)
-    if "vertical_forces" not in data or not np.isclose(data["step_dt"], 1 / 30):
-        raise ValueError("Expected 30 Hz traces with signed vertical forces")
-    order = [data["vertical_links"].tolist().index(name) for name in CONTACT_LINKS]
-    joints = list(range(7)) + [7 + data["joint_names"].tolist().index(name) for name in CSV_JOINTS]
     mounts = []
     for name in CONTACT_LINKS[:2]:
         wrist = robot.GetDefaultPrim().GetChild(name)
@@ -136,6 +131,68 @@ def check_trace(path, motions, robot):
             raise ValueError("Expected the G1 rubber wrist pad asset")
         transform, _ = UsdGeom.XformCache().ComputeRelativeTransform(pad, wrist)
         mounts.append(np.asarray(transform.ExtractTranslation()))
+    return mounts
+
+
+def first_attempt(done, completed):
+    """Pair the terminal outcome with the preceding poses. The terminal pose is already a reset."""
+    if not done.any():
+        raise ValueError("Increase --video_steps to cover the first attempt in every evaluation world")
+    end = int(done.argmax())
+    return end, bool(completed[end])
+
+
+def source_clips(path, motions, usd):
+    """Reconstruct ordered support in single-obstacle trials at the source clip's own height."""
+    from course_starts import library
+
+    from pxr import Usd
+
+    from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
+
+    robot = Usd.Stage.Open(str(usd))
+    mounts = pad_mounts(robot)
+    data = np.load(path)
+    if "normal_z" not in data or "goal_completed" not in data or not np.isclose(data["step_dt"], 1 / 30):
+        raise ValueError("Expected a 30 Hz --trace with signed normal forces and goal outcomes")
+    names, tasks = data["task_names"].tolist(), data["tasks"]
+    sources, _ = library(motions, usd, names, tasks, [True] * len(names))
+    edges = {i: np.array([x, y, z, np.cos(angle), np.sin(angle), rise]) for i, _, _, x, y, z, angle, rise, _ in sources}
+    links = [data["contact_names"].tolist().index(name) for name in CONTACT_LINKS]
+    joints = [data["joint_names"].tolist().index(name) for name in CSV_JOINTS]
+    root, q, loads = data["root"], data["joint_pos"], data["normal_z"]
+    done, completed, origin = data["done"], data["goal_completed"], data["origin"]
+    rows = []
+    for i, (task, rung) in enumerate(zip(data["eval_task"], data["rung"], strict=True)):
+        if task not in edges or rung not in (0, 4):
+            continue
+        end, success = first_attempt(done[:, i], completed[:, i])
+        state = np.concatenate((root[:end, i], q[:end, i][:, joints]), axis=1)
+        state[:, :3] -= origin[i]
+        force = loads[:end, i][:, links]
+        if not np.isfinite(state).all() or not np.isfinite(force).all():
+            raise ValueError(f"Invalid poses or loads for {names[task]}")
+        positions = np.empty((end, len(links), 3))
+        if end:
+            for j, (p, r) in enumerate(link_poses(robot, state, CONTACT_LINKS)):
+                positions[:, j] = p + r.apply(mounts[j]) if j < 2 else p
+        outcome = measure_leg(edges[task], positions, force, state[:, 2])
+        rows.append({"id": i, "task": names[task], "rung": int(rung), "n": end, "success": success, **outcome})
+    if not rows:
+        raise ValueError("No nominal or displaced starts on a source ascent with demonstrated hand placement")
+    return rows
+
+
+def check_trace(path, motions, robot):
+    """Reconstruct wrist pads from the asset and poses, independently of the training reward history."""
+    from isaaclab_tasks.mdp2.tracking.mdp.events import CSV_JOINTS
+
+    data = np.load(path)
+    if "vertical_forces" not in data or not np.isclose(data["step_dt"], 1 / 30):
+        raise ValueError("Expected 30 Hz traces with signed vertical forces")
+    order = [data["vertical_links"].tolist().index(name) for name in CONTACT_LINKS]
+    joints = list(range(7)) + [7 + data["joint_names"].tolist().index(name) for name in CSV_JOINTS]
+    mounts = pad_mounts(robot)
     frames = data["frames"]
     loads = data["vertical_forces"]
     rows = []
@@ -185,10 +242,14 @@ if __name__ == "__main__":
     parser.add_argument("motions", type=Path)
     parser.add_argument("robot", type=Path)
     parser.add_argument("traces", type=Path, nargs="+")
-    parser.add_argument("--all_starts", action="store_true", help="Report all first episodes from --support_audit")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--all_starts", action="store_true", help="Report all first episodes from --support_audit")
+    mode.add_argument("--source_clips", action="store_true", help="Report single-obstacle attempts from --trace")
     args = parser.parse_args()
     if args.all_starts:
         reports = {str(path): all_starts(path, args.motions) for path in args.traces}
+    elif args.source_clips:
+        reports = {str(path): source_clips(path, args.motions, args.robot) for path in args.traces}
     else:
         robot = Usd.Stage.Open(str(args.robot))
         reports = {str(path): check_trace(path, args.motions, robot) for path in args.traces}

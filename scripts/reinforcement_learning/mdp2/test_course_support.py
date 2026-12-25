@@ -20,7 +20,17 @@ from course_support import (
     ledges,
     placements,
 )
-from score_hand_support import measure_leg, ordered_support
+from score_hand_support import first_attempt, measure_leg, ordered_support
+
+
+def test_source_attempt_excludes_reset_pose_and_later_success():
+    done = np.array([False, True, False, True])
+    goal = np.array([False, False, False, True])
+    assert first_attempt(done, goal) == (1, False)
+    assert first_attempt(done[1:], goal[1:]) == (0, False)
+    assert first_attempt(done[2:], goal[2:]) == (1, True)
+    with pytest.raises(ValueError, match="video_steps"):
+        first_attempt(done[:1], goal[:1])
 
 
 def test_ledges_are_measured_from_supporting_faces_after_a_turn():

@@ -2787,6 +2787,8 @@ if args.trace:
             "stage",
             "episode",
             "contact",
+            "normal_z",
+            "goal_completed",
             "terms",
             "obs",
         )
@@ -2812,12 +2814,21 @@ if args.trace:
             rows["body_vel"].append(link_linear_velocity(data, slice(T, None), slice(None)))
             rows["effort"].append(robot.actuators.applied_effort.torch[T:, moved].clone())
             rows["done"].append((terminated | truncated)[T:].clone())
+            reached = completed_goal(
+                env.transition.reward_terms.torch[:, goal_index],
+                env.transition.termination_terms.torch,
+                deadline_index,
+                truncated,
+            )
+            rows["goal_completed"].append(reached[T:].clone())
             rows["terms"].append(env.transition.termination_terms.torch[T:].clone())
             rows["obs"].append(obs["policy"][T:].clone())
             rows["stage"].append(stage[T:].clone())
             rows["episode"].append(episode[T:].clone())
             # The largest contact force on each link over the step [N].
             rows["contact"].append(contact_sensor.data.net_forces_w_history.torch[T:].norm(dim=-1).amax(1).clone())
+            # Use the reaction at the sample time for comparisons with reconstructed pad positions.
+            rows["normal_z"].append(contact_sensor.data.net_normal_forces_w_history.torch[T:, 0, :, 2].clone())
     table = arrays[mdp2.term_state(START, "clip_joint_pos")].torch
     np.savez(
         args.trace,
