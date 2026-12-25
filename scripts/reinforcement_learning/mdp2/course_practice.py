@@ -324,6 +324,7 @@ class PairedPractice:
         self.bank = bank.T.contiguous()
         self.bias = bank.square().sum(1)
         self.running = False
+        self.support = None
         self.effects = bank.new_zeros(len(families), 2, 4)
         self.counts = bank.new_zeros(len(families), 2)
         self.summary = bank.new_zeros(len(families), 2, 6)
@@ -348,6 +349,8 @@ class PairedPractice:
         first = first.repeat_interleave(COPIES)
         task[:, 2] = first + self.stride[index] * (self.copies >= 3)
         origin = tile_origin[task[:, 0]]
+        if self.support is not None:
+            self.support.prepare(first, task[:, 2], origin)
         self.landing = self.poses[first, :3] + origin
         self.goal = self.poses[task[:, 2], :3] + origin
         self.live = torch.ones_like(self.ids, dtype=torch.bool)
@@ -406,6 +409,8 @@ class PairedPractice:
     def finish(self):
         """Store assigned outcomes in their source clip, even after failure and reset."""
         success = (self.held >= 30).view(-1, 2, 3)
+        if self.support is not None:
+            success = self.support.score(success)
         result = paired_effects(success, self.error.view(-1, 2, 3), self.changed)
         difference = result[..., :2] * self.available[..., None]
         self.effects.index_add_(0, self.clip, torch.cat((difference, difference.square()), dim=-1))
@@ -420,6 +425,7 @@ class PairedPractice:
         """Report raw totals before the scheduler consumes them, in tracking-task order and then by exit."""
         return {
             "tasks": self.updates.eligible.tolist(),
+            "support": self.support.log() if self.support is not None else None,
             "blocks": self.batches,
             "trials": self.counts.tolist(),
             "totals": self.summary.tolist(),
@@ -441,4 +447,6 @@ class PairedPractice:
         self.summary.zero_()
         self.updates.stats.zero_()
         self.updates.feedback_stats.zero_()
+        if self.support is not None:
+            self.support.totals.zero_()
         self.batches = 0

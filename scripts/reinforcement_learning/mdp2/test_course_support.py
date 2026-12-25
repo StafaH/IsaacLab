@@ -15,6 +15,7 @@ from course_support import (
     ClimbSupport,
     SupportHistory,
     TrackingSupport,
+    TrialSupport,
     approach_state,
     ledges,
     placements,
@@ -238,6 +239,36 @@ def test_lift_practice_ends_before_either_ankle_reaches_the_upper_surface():
     assert before_upper_foot(ankles, edge, 2) == 7
     with pytest.raises(ValueError, match="reach followed"):
         before_upper_foot(ankles, edge, 8)
+
+
+def test_trial_scores_require_every_planned_rise_and_drop_pressure_from_previous_blocks():
+    table = torch.tensor([[0, 0, 0.5, 1, 0, 0.5], [1, 0, 1.0, 1, 0, 0.5], [1, 0, 0.6, 1, 0, 0.1]])
+    trial = TrialSupport(table, 6)
+    first = torch.zeros(6, dtype=torch.long)
+    goal = torch.tensor([0, 0, 0, 1, 1, 1])
+    origin = torch.tensor([[2.0, -1.0, 0.0]]).expand(6, -1)
+    trial.prepare(first, goal, origin)
+    links = torch.zeros(6, 4, 7)
+    links[:, :, 6] = 1
+    live = torch.ones(6, dtype=torch.bool)
+    force = torch.zeros(6, 4)
+    held = torch.ones(1, 2, 3, dtype=torch.bool)
+    held[0, 0, 2] = False
+    for stage in (0, 1):
+        links[:, :, :3] = torch.tensor([2.1 + stage, -1.0, 0.54 + 0.5 * stage])
+        force[:, 0] = 120.0
+        force[1, 2] = 200.0  # Foot first, despite reaching the goal.
+        force[4 + stage, 0] = 0.0  # Each of these continuing copies misses one required rise.
+        for _ in range(3):
+            trial.observe(live, first + stage, links, force, torch.ones(6))
+        live[:3] = False
+    assert trial.score(held).tolist() == [[[True, False, False], [True, False, False]]]
+    assert trial.log()["stop"] == [3, 2, 2, 1]
+    assert trial.log()["continue"] == [3, 3, 1, 1]
+    trial.prepare(first, goal, origin)
+    assert not trial.score(held).any()
+    trial.prepare(first + 2, goal.fill_(2), origin)
+    assert torch.equal(trial.score(held), held)
 
 
 def test_tracking_support_counts_only_pre_reach_starts_and_keeps_policy_roles_separate():

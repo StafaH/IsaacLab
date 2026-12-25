@@ -107,6 +107,7 @@ if [[ ${MOTION_ENVELOPE:-0} == 1 ]]; then opts+=(--motion_envelope); fi
 if [[ ${HAND_SUPPORT:-0} == 1 ]]; then opts+=(--hands 1 --support_climbs); fi
 if [[ ${SUPPORT_STARTS:-0} == 1 ]]; then opts+=(--support_starts); fi
 if [[ ${REQUIRE_SUPPORT:-0} == 1 ]]; then opts+=(--require_support); fi
+if [[ ${PRACTICE_SUPPORT:-0} == 1 ]]; then opts+=(--practice_support); fi
 if [[ ${MATCH_APPROACH:-0} == 1 ]]; then opts+=(--match_approach); fi
 if [[ ${LIFT_STARTS:-0} == 1 ]]; then opts+=(--lift_starts); fi
 if [[ ${SUPPORTED_CLEARANCE:-0} == 1 ]]; then opts+=(--supported_clearance); fi

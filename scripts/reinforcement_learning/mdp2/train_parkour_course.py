@@ -52,6 +52,7 @@ from course_support import (
     SupportedClearance,
     SupportHistory,
     TrackingSupport,
+    TrialSupport,
     course_ledges,
     support_termination,
 )
@@ -381,6 +382,7 @@ parser.add_argument(
     help="Train a residual tracker alongside the course actor and select the source of its tracking labels",
 )
 parser.add_argument("--stop_practice", action="store_true", help="End half of short course practice at the next goal")
+parser.add_argument("--practice_support", action="store_true", help="Enforce hand support in paired trial scoring")
 parser.add_argument(
     "--practice_rule",
     choices=["verified", "shuffled", "uniform", "deficit"],
@@ -445,6 +447,8 @@ if args.route_preview and (args.actor != "full" or args.tracker or args.distill 
     parser.error("Route preview uses the full actor without reference inputs or a teacher")
 if args.stop_practice and not args.full_courses:
     parser.error("Stop practice needs separate full and practice worlds")
+if args.practice_support and not (args.practice_rule and args.require_support):
+    parser.error("Hand-aware trial scores require paired practice and mandatory hand support")
 if args.motion_feedback and (not args.practice_rule or args.distill or args.tracker or args.action_scale <= 0):
     parser.error("Motion feedback requires paired practice with a positive action scale and no external targets")
 if args.joint_tracker and (
@@ -1830,6 +1834,8 @@ if args.support_climbs:
     )
     match = ApproachMatch(paths.to(DEVICE), T) if args.match_approach else None
     support = ClimbSupport(ledge_table, T, args.recovery_steps, missed, match, transfer=args.foot_transfer)
+    if args.practice_support:
+        paired.support = TrialSupport(ledge_table, paired_rows.stop - paired_rows.start)
     if split is not None and approaches is not None:
         source_rows = slice(split.labels.start, T)
         source_support = TrackingSupport(approaches.library, TASKS, T // 4)
@@ -2056,6 +2062,15 @@ def take_step(obs, step):
             actions[evals[a]] = evaluation_actions(ppo, eval_input, evals[a])
         if paired is not None:
             if paired.running:
+                if paired.support is not None:
+                    # Observe before reset_trials can score and replace the outgoing block.
+                    paired.support.observe(
+                        paired.live,
+                        stage[paired_rows],
+                        robot.data.body_link_pose_w.torch[paired_rows, support_links, :7],
+                        support_sensor.data.net_normal_forces_w_history.torch[paired_rows, 0, support_ids, 2],
+                        robot.data.root_link_pose_w.torch[paired_rows, 2],
+                    )
                 paired.intervene(learners[0], obs["policy"], actions)
             boundary = k % practice.BLOCK == 0 and step == args.steps - 1
             if boundary:

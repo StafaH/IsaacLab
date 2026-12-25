@@ -206,6 +206,46 @@ class SupportHistory:
         }
 
 
+class TrialSupport:
+    """Require ordered hand use on every tall step of a stop or continue trial."""
+
+    def __init__(self, table, count):
+        self.table = table
+        self.history = SupportHistory(count, 2, table.device)
+        self.totals = torch.zeros(2, 4, device=table.device, dtype=torch.long)
+
+    def prepare(self, first, goal, origin):
+        """Determine required rises from the planned route, independently of how far each copy gets."""
+        self.edges = self.table[torch.stack((first, goal), dim=1)]
+        self.edges[:, :, :3] += origin[:, None]
+        self.required = self.edges[:, :, 5] >= MIN_RISE
+        self.required[:, 1] &= first != goal
+        self.history.values.zero_()
+        self.history.previous.fill_(-1)
+
+    def observe(self, live, stage, links, force, height):
+        """Stop accumulating evidence on the first failure, even if the world resets before scoring."""
+        leg = stage.long().clamp(0, 1)
+        edge = self.edges[self.history.worlds, leg]
+        self.history.observe(live, leg, edge, links, force, height)
+
+    def score(self, held):
+        """Count all assigned copies by exit, including groups with zero proposed change."""
+        supported = self.history.values[:, :, self.history.fields.index("supported")].bool()
+        valid = (supported | ~self.required).all(1).view_as(held)
+        eligible = self.required.any(1).view_as(held)
+        events = torch.stack((eligible, eligible & held, eligible & valid, eligible & valid & held), dim=-1)
+        self.totals += events.sum((0, 2))
+        return held & valid
+
+    def log(self):
+        return {
+            "fields": ["eligible", "held", "supported", "held_with_support"],
+            "stop": self.totals[0].tolist(),
+            "continue": self.totals[1].tolist(),
+        }
+
+
 class TrackingSupport:
     """Separate failure to reproduce support in tracking from failure to transfer to a course.
 
