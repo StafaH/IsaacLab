@@ -22,7 +22,7 @@ GAP_RULES = ("support_gap", "shuffled_gap")
 
 
 class TrackingSplit:
-    """Divide the tracking quarter between two on-policy learners in one simulation.
+    """Divide the tracking worlds between two on-policy learners in one simulation.
 
     The course actor drives its own tracking rows and gets simultaneous, detached
     action labels there. Only the residual tracker sees the next reference frame.
@@ -30,12 +30,17 @@ class TrackingSplit:
     environment and optimization budgets matched.
     """
 
-    def __init__(self, worlds, policy_width, critic_width, reference_width, actions, preview_width):
-        if worlds % 8 or worlds < 8:
+    def __init__(
+        self, worlds, policy_width, critic_width, reference_width, actions, preview_width, tracking_worlds=None
+    ):
+        if tracking_worlds is None and (worlds % 8 or worlds < 8):
             raise ValueError("Splitting the tracking quarter requires a multiple of eight worlds")
+        tracking_worlds = worlds // 4 if tracking_worlds is None else tracking_worlds
+        if not 0 < tracking_worlds < worlds or tracking_worlds % 2:
+            raise ValueError("Expected two equal sets of tracking worlds and at least one goal world")
         if critic_width != policy_width + 3 + reference_width:
             raise ValueError("Expected full observations followed by episode, reference and optional preview")
-        half = worlds // 8
+        half = tracking_worlds // 2
         self.student = slice(0, worlds - half)
         self.labels = slice(worlds - 2 * half, worlds - half)
         self.tracker = slice(worlds - half, worlds)

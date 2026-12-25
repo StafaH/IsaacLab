@@ -457,7 +457,11 @@ if args.practice_rule in practice.GAP_RULES and not (
 if args.motion_feedback and (not args.practice_rule or args.distill or args.tracker or args.action_scale <= 0):
     parser.error("Motion feedback requires paired practice with a positive action scale and no external targets")
 if args.joint_tracker and (
-    not args.practice_rule
+    (not args.practice_rule and (args.courses or args.actor != "full" or args.allocation != "uniform"))
+    or args.load
+    or args.teacher
+    or args.replay_allocation
+    or args.probe_dynamics
     or args.motion_feedback
     or args.tracker
     or args.distill
@@ -465,10 +469,11 @@ if args.joint_tracker and (
     or args.action_scale <= 0
     or args.frozen
     or args.schedule != "fixed"
-    or args.num_envs % 8
-    or (args.num_envs // 8 * args.steps) % args.minibatches
+    or round(args.num_envs * args.share) % 2
+    or (round(args.num_envs * args.share) // 2 * args.steps) % args.minibatches
+    or (args.num_envs * args.steps) % args.minibatches
 ):
-    parser.error("Joint tracking requires fixed from-scratch paired practice with divisible tracking minibatches")
+    parser.error("Use fixed from-scratch paired practice or a single-box control with divisible tracking minibatches")
 if args.practice_rule and (
     not args.full_courses
     or not args.course_offsets
@@ -993,7 +998,6 @@ if args.full_courses:
     is_tower = root_pose[tasks[:, 2], 2] > root_pose[tasks[:, 1], 2] + 0.2
     if is_tower[full_tasks].sum() * 2 != full_count:
         parser.error("Provide equal numbers of lines and towers for full runs")
-    fixed_kind = (torch.arange(T, device=DEVICE) >= T - round(T * args.share)).long()
     full_stats = zeros(3, 2)
     full_family = is_tower[full_tasks].long()
     if args.course_offsets:
@@ -1132,6 +1136,10 @@ if args.support_starts:
     approaches = course_starts.PracticeStarts(placement, examples, ledge_table, T, full_count, args.seed)
 
 
+if full_count or args.joint_tracker:
+    fixed_kind = (torch.arange(T, device=DEVICE) >= T - round(T * args.share)).long()
+
+
 def draw():
     """Write the next episode of every world.
 
@@ -1140,7 +1148,10 @@ def draw():
     task start on the first frame of the task and on frames a quarter, a half, and three quarters of the way to the
     goal, and, on the last rung, on the first frame, away from where the clip starts.
     """
-    kind = fixed_kind if full_count else (torch.rand(T, device=DEVICE) < shares[arm[:T]]).long()
+    if full_count or args.joint_tracker:
+        kind = fixed_kind
+    else:
+        kind = (torch.rand(T, device=DEVICE) < shares[arm[:T]]).long()
     drawn = torch.multinomial(task_shares, T, replacement=True)
     drawn = torch.where(kind == 1, drawn[1], drawn[0])
     if full_count:
@@ -1305,6 +1316,7 @@ if args.joint_tracker:
         len(body.joint_names) + 3 * body.num_bodies,
         env.mdp.action_dim,
         3 if args.route_preview else 0,
+        tracking_worlds=round(T * args.share),
     )
     train[0] = split.student
 imitate = args.teacher is not None or args.distill is not None or args.motion_feedback or split is not None
@@ -2603,7 +2615,7 @@ for k in range(1, args.iterations + 1):
                 "fields": ["episodes", "terminated", "steps"],
                 "student": guide_stats[0].tolist(),
                 "tracker": guide_stats[1].tolist(),
-                "worlds_each": T // 8,
+                "worlds_each": split.tracker.stop - split.tracker.start,
                 "std": guide.agent.log_std.exp().mean().item(),
             }
             guide_stats.zero_()

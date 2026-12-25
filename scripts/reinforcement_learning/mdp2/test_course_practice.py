@@ -58,6 +58,16 @@ def test_tracking_split_rejects_partial_roles_and_unknown_critic_layouts():
         TrackingSplit(16, 7, 15, 4, 2, 0)
 
 
+def test_single_box_control_can_give_equal_budgets_to_goal_imitation_and_tracker():
+    split = TrackingSplit(12, 7, 14, 4, 2, 0, tracking_worlds=8)
+    assert split.student == slice(0, 8)
+    assert split.labels == slice(4, 8)
+    assert split.tracker == slice(8, 12)
+    for count in (0, 7, 12):
+        with pytest.raises(ValueError, match="two equal sets"):
+            TrackingSplit(12, 7, 14, 4, 2, 0, tracking_worlds=count)
+
+
 def test_audit_distinguishes_a_uniform_warmup_tied_priorities_and_misassigned_credit():
     priority = np.array([-1, 0, 0])
     verified = np.array([1, 4, 4]) / 9
