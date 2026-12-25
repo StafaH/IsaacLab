@@ -443,6 +443,7 @@ parser.add_argument(
     "--lead_in", type=float, default=0.0, help="Signed approach offset along the reverse goal heading [m]"
 )
 parser.add_argument("--climber", help="Frozen full policy used after the approach waypoint")
+parser.add_argument("--landing_clips", default="", help="Practice exits from aligned top poses of these training clips")
 parser.add_argument("--ledge_actor", help="Frozen single-obstacle policy for a privileged two-controller audit")
 parser.add_argument("--ledge_command", choices=("course", "forward", "turn"), default="course")
 parser.add_argument("--ledge_brake", action="store_true", help="Request a slower entry before a tall climb")
@@ -454,6 +455,8 @@ if args.route_preview and (args.actor != "full" or args.tracker or args.distill 
     parser.error("Route preview uses the full actor without reference inputs or a teacher")
 if args.stop_practice and not args.full_courses:
     parser.error("Stop practice needs separate full and practice worlds")
+if args.landing_clips and not args.support_starts:
+    parser.error("Landing practice requires aligned support starts")
 if args.practice_support and not (args.practice_rule and args.require_support):
     parser.error("Hand-aware trial scores require paired practice and mandatory hand support")
 if args.practice_rule in practice.GAP_RULES and not (
@@ -1150,7 +1153,17 @@ if args.support_starts:
         MOTIONS_DIR, ROBOT_USD, names, tasks.tolist(), seen.tolist(), match=args.match_approach, lift=args.lift_starts
     )
     placement = arrays[mdp2.term_state("events.approach", "placement")].torch
-    approaches = course_starts.PracticeStarts(placement, examples, ledge_table, T, full_count, args.seed)
+    exits = None
+    if args.landing_clips:
+        wanted = {f"climb_{int(clip):02d}" for clip in args.landing_clips.split(",")}
+        exits = torch.full_like(tasks[:, 2], -1)
+        for task_id, *_ in examples:
+            clip = names[task_id].split()[0]
+            if clip in wanted:
+                exits[task_id] = tasks[task_id, 2]
+        if not (exits >= 0).any():
+            parser.error("No training ascents matched the requested landing clips")
+    approaches = course_starts.PracticeStarts(placement, examples, ledge_table, T, full_count, args.seed, exits=exits)
 
 
 if full_count or args.joint_tracker:
@@ -1236,7 +1249,9 @@ def draw():
         task[:, 2] = torch.where(stop, frame + stride[drawn], task[:, 2])
     pending[:T] = write_episodes(task, frame, kind.float(), offset, drawn)
     if approaches is not None:
-        approaches.draw(torch.minimum(frame + stride[drawn], task[:, 2]), on_course & (kind == 0), task_shares[1])
+        approaches.draw(
+            torch.minimum(frame + stride[drawn], task[:, 2]), on_course & (kind == 0), task_shares[1], departure=frame
+        )
     origin[:T] = tile_origin[task[:, 0]]
     meta["next_task"][:T] = drawn
     meta["next_kind"][:T] = kind

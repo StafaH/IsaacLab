@@ -186,7 +186,7 @@ def align(source, target):
 class PracticeStarts:
     """Draw aligned reset poses for half of eligible short practices, using current clip reset shares."""
 
-    def __init__(self, placement, library, ledges, count, full, seed):
+    def __init__(self, placement, library, ledges, count, full, seed, *, exits=None):
         self.output = placement[:count]
         self.library = ledges.new_tensor(library)
         self.ledges = ledges
@@ -195,9 +195,12 @@ class PracticeStarts:
         self.running = torch.zeros(count, device=ledges.device, dtype=torch.bool)
         self.totals = ledges.new_zeros(len(library))
         self.lift = torch.zeros_like(self.totals)
+        self.exits = exits
+        self.landing = torch.zeros_like(self.totals)
+        self.on_top = torch.zeros_like(self.running)
         self.selected = torch.zeros_like(self.running, dtype=torch.long)
 
-    def draw(self, destination, course, weights):
+    def draw(self, destination, course, weights, departure=None):
         edge = self.ledges[destination]
         # Restrict the tracking distribution to climbs of similar height.
         valid = (edge[:, 5:6] - self.library[None, :, 7]).abs() <= 0.055
@@ -211,12 +214,30 @@ class PracticeStarts:
         self.output[:, 0] = torch.where(active, frame + 1, 0.0)
         self.output[:, 1:] = align(source[:, 3:8], edge)
         self.selected.copy_(selected)
+        if self.exits is not None:
+            # Use the other half of the draw. Keep the approach placements and all full episodes intact.
+            # The root is already on top, so align the top planes regardless of the rise below them.
+            prior = self.ledges[departure]
+            ids = self.library[:, 0].long()
+            prob = weights[ids] * (self.exits[ids] >= 0)
+            mass, index = (prob / -u[:, 2:].clamp_min(1e-12).log()).max(1)
+            land = course & (prior[:, 5] >= MIN_RISE) & (mass > 0) & (u[:, 0] >= 0.5)
+            land[: self.full] = False
+            source = self.library[index]
+            transform = align(source[:, 3:8], prior)
+            transform[:, 2] = prior[:, 2] - source[:, 5] + 0.01
+            self.output[:, 0] = torch.where(land, self.exits[ids[index]] + 1, self.output[:, 0])
+            self.output[:, 1:] = torch.where(land[:, None], transform, self.output[:, 1:])
+            self.selected.copy_(torch.where(land, index, selected))
+            self.on_top.copy_(land)
 
     def start(self, reset):
         self.running.copy_(torch.where(reset, self.output[:, 0] > 0, self.running))
         self.totals.index_add_(0, self.selected, (self.running & reset).float())
         lift = self.output[:, 0] - 1 >= self.library[self.selected, 8]
-        self.lift.index_add_(0, self.selected, (self.running & reset & lift).float())
+        self.lift.index_add_(0, self.selected, (self.running & reset & lift & ~self.on_top).float())
+        if self.exits is not None:
+            self.landing.index_add_(0, self.selected, (self.on_top & reset).float())
 
     def log(self):
         result = {
@@ -226,4 +247,7 @@ class PracticeStarts:
         }
         self.totals.zero_()
         self.lift.zero_()
+        if self.exits is not None:
+            result["landing_resets"] = self.landing.long().tolist()
+            self.landing.zero_()
         return result

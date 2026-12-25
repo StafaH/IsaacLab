@@ -106,6 +106,7 @@ if [[ ${MOTION_LADDER:-0} == 1 ]]; then opts+=(--motion_ladder); fi
 if [[ ${MOTION_ENVELOPE:-0} == 1 ]]; then opts+=(--motion_envelope); fi
 if [[ ${HAND_SUPPORT:-0} == 1 ]]; then opts+=(--hands 1 --support_climbs); fi
 if [[ ${SUPPORT_STARTS:-0} == 1 ]]; then opts+=(--support_starts); fi
+if [[ -n ${LANDING_CLIPS:-} ]]; then opts+=(--landing_clips "$LANDING_CLIPS"); fi
 if [[ ${REQUIRE_SUPPORT:-0} == 1 ]]; then opts+=(--require_support); fi
 if [[ ${PRACTICE_SUPPORT:-0} == 1 ]]; then opts+=(--practice_support); fi
 if [[ ${MATCH_APPROACH:-0} == 1 ]]; then opts+=(--match_approach); fi

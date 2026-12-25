@@ -605,3 +605,33 @@ def test_push_motion_requires_transfer_and_scores_limits_without_clipping_poses(
     assert same["limit_frames_over_0.01_rad"] == 1
     assert same["max_excess_deg"] == pytest.approx(np.rad2deg(0.1))
     assert push_motion(poses, np.zeros_like(poses), limits, 31, 42)["mean_rms_deg"] > 0
+
+
+def test_landing_resets_keep_approach_draws_and_only_use_training_top_frames():
+    from course_starts import PracticeStarts
+
+    examples = [(0, 21, 35, 0, 0, 0.55, 0, 0.55, 36), (1, 70, 75, 0, 0, 0.55, 0, 0.55, 72)]
+    # A lower previous step should shift the standing pose down, not leave it floating.
+    table = torch.tensor([[3, 2, 0.46, 0, 1, 0.46], [2, 4, 1.0, 1, 0, 0.54], [4, 2, 0.1, 1, 0, -0.9]])
+    departure = torch.zeros(256, dtype=torch.long)
+    departure[144:] = 2
+    dest = torch.ones_like(departure)
+    dest[96:192] = 2
+    weights = torch.tensor([0.5, 0.5])
+    eligible = torch.arange(256) < 192
+    control = torch.zeros(300, 5)
+    output = torch.zeros_like(control)
+    PracticeStarts(control, examples, table, 256, 64, 15).draw(dest, eligible, weights)
+    starts = PracticeStarts(output, examples, table, 256, 64, 15, exits=torch.tensor([-1, 88]))
+    starts.draw(dest, eligible, weights, departure=departure)
+    landed = torch.where(output[:, 0] == 89)[0]
+    assert len(landed) > 0 and (landed >= 64).all() and (landed < 144).all()
+    assert (control[landed, 0] == 0).all()
+    unchanged = output[:, 0] != 89
+    torch.testing.assert_close(output[unchanged], control[unchanged])
+    torch.testing.assert_close(output[landed[0], 1:], torch.tensor([3.0, 2.0, -0.08, np.pi / 2]))
+    starts.start(torch.arange(256) == landed[0])
+    log = starts.log()
+    assert log["landing_resets"] == [0, 1] and log["lift_resets"] == [0, 0]
+    starts.draw(dest, eligible, torch.tensor([1.0, 0.0]), departure=departure)
+    assert not (output[:, 0] == 89).any()
