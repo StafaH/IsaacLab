@@ -18,6 +18,7 @@ from torch.nn import functional as F
 COPIES = 6  # Two exits, each with one intervention and two controls.
 BLOCK = 25  # 250 control steps, including a common reset at the end.
 COMMAND_RMS = 0.025  # radians
+GAP_RULES = ("support_gap", "shuffled_gap")
 
 
 class TrackingSplit:
@@ -266,7 +267,7 @@ def practice_weights(rule, scores, failure, generator):
     if rule == "uniform":
         return torch.full_like(scores, 1 / len(scores))
     weights = tournament(scores[None], eligible)
-    if rule == "shuffled":
+    if rule in ("shuffled", "shuffled_gap"):
         weights = shuffle_allocation(weights, eligible, generator)
     return weights[0]
 
@@ -325,6 +326,7 @@ class PairedPractice:
         self.bias = bank.square().sum(1)
         self.running = False
         self.support = None
+        self.support_gap = None
         self.effects = bank.new_zeros(len(families), 2, 4)
         self.counts = bank.new_zeros(len(families), 2)
         self.summary = bank.new_zeros(len(families), 2, 6)
@@ -423,6 +425,7 @@ class PairedPractice:
 
     def log(self):
         """Report raw totals before the scheduler consumes them, in tracking-task order and then by exit."""
+        trials = priorities(self.effects, self.counts).tolist()
         return {
             "tasks": self.updates.eligible.tolist(),
             "support": self.support.log() if self.support is not None else None,
@@ -430,7 +433,8 @@ class PairedPractice:
             "trials": self.counts.tolist(),
             "totals": self.summary.tolist(),
             "fields": ["success_effect", "motion_rank", "all_succeed", "disagree", "nominal", "updated"],
-            "priority": priorities(self.effects, self.counts).tolist(),
+            "priority": self.support_gap.tolist() if self.support_gap is not None else trials,
+            "trial_priority": trials,
             "model": self.updates.stats.tolist(),
             "model_fields": ["loss_sum", "fit_windows", "tracking_windows", "updates"],
             "feedback": self.updates.feedback_stats.tolist(),
@@ -440,7 +444,10 @@ class PairedPractice:
     def allocate(self, weights, rule):
         """Change tracking reset shares only. An unsupported comparison receives neutral priority."""
         eligible = self.updates.eligible
-        self.scores = priorities(self.effects, self.counts)
+        if rule in GAP_RULES and self.support_gap is None:
+            raise ValueError("Missing support rates from the two tracking cohorts")
+        self.scores = self.support_gap if rule in GAP_RULES else priorities(self.effects, self.counts)
+        self.support_gap = None
         weights[eligible] = practice_weights(rule, self.scores, weights[eligible], self.shuffle)
         self.effects.zero_()
         self.counts.zero_()

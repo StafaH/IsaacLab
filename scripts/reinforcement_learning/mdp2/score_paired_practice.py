@@ -31,17 +31,38 @@ def check_weights(rule, observed, previous):
         _, group, counts = np.unique(previous, return_inverse=True, return_counts=True)
         cdf = counts.cumsum() / len(observed)
         expected = (np.diff(np.r_[0.0, cdf**2]) / counts)[group]
-    if rule == "shuffled":
+    if rule in ("shuffled", "shuffled_gap"):
         expected, observed = np.sort(expected), np.sort(observed)
     if not np.allclose(observed, expected, rtol=0, atol=1.0e-6):
         raise ValueError("Tracking probabilities do not implement the preceding clip priorities")
+
+
+def check_support_gap(support, tasks, observed):
+    """Reconstruct the allocation signal from completed pre-reach episodes in each tracking role."""
+    expected = np.zeros(len(tasks))
+    ids = support["tasks"]
+    if len(set(ids)) != len(ids) or not set(ids).issubset(tasks):
+        raise ValueError("Invalid support source tasks")
+    for i, task in enumerate(ids):
+        rates = []
+        for role in ("student", "tracker"):
+            counts = support[role][i]
+            attempts, transfers = counts[0], counts[-1]
+            if not 0 <= transfers <= min(counts[2], counts[4]) <= attempts:
+                raise ValueError("Invalid support transfer count")
+            if attempts:
+                rates.append(transfers / attempts)
+        if len(rates) == 2:
+            expected[tasks.index(task)] = np.sign(rates[1] - rates[0])
+    if not np.array_equal(expected, observed):
+        raise ValueError("Priority does not match the hand-to-foot transfer gap")
 
 
 def summarize_practice(run):
     """Verify role budgets, intervention totals and scheduling delay on each logged interval."""
     args = run["args"]
     rule = args["practice_rule"]
-    if rule not in ("verified", "shuffled", "uniform", "deficit"):
+    if rule not in ("verified", "shuffled", "uniform", "deficit", "support_gap", "shuffled_gap"):
         raise ValueError("Expected paired practice")
     if any(args.get(key) for key in ("load", "teacher", "distill", "replay_allocation", "frozen", "probe_dynamics")):
         raise ValueError("Only from-scratch training is eligible")
@@ -103,6 +124,8 @@ def summarize_practice(run):
                 groups[label] += evidence[selected].sum(0)
             active += int(np.ptp(previous) > 0)
         previous = np.asarray(data["priority"])
+        if rule in ("support_gap", "shuffled_gap"):
+            check_support_gap(row["tracking_support"], data["tasks"], previous)
         if previous.shape != (clips.sum(),) or not np.isin(previous, [-1, 0, 0.5, 1]).all():
             raise ValueError("Invalid trial priority")
         total += expected

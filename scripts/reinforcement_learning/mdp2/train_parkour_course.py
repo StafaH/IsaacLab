@@ -386,7 +386,7 @@ parser.add_argument("--practice_support", action="store_true", help="Enforce han
 parser.add_argument("--toward_edge", action="store_true", help="Require simultaneous lift and approach by one foot")
 parser.add_argument(
     "--practice_rule",
-    choices=["verified", "shuffled", "uniform", "deficit"],
+    choices=["verified", "shuffled", "uniform", "deficit", *practice.GAP_RULES],
     help="Test motion updates in training worlds and select tracking probabilities with this rule",
 )
 parser.add_argument("--probe_dynamics", choices=["smoke", "full"], help="Run a paired dynamics audit instead of PPO")
@@ -450,6 +450,10 @@ if args.stop_practice and not args.full_courses:
     parser.error("Stop practice needs separate full and practice worlds")
 if args.practice_support and not (args.practice_rule and args.require_support):
     parser.error("Hand-aware trial scores require paired practice and mandatory hand support")
+if args.practice_rule in practice.GAP_RULES and not (
+    args.joint_tracker and args.support_starts and args.practice_support
+):
+    parser.error("Support gap allocation requires joint tracking, source hand geometry and paired support checks")
 if args.motion_feedback and (not args.practice_rule or args.distill or args.tracker or args.action_scale <= 0):
     parser.error("Motion feedback requires paired practice with a positive action scale and no external targets")
 if args.joint_tracker and (
@@ -2591,6 +2595,8 @@ for k in range(1, args.iterations + 1):
                 row["motion_weight"] = args.motion_cost * terrain_ladder.height_fraction().item()
             motion_totals.zero_()
         if paired is not None:
+            if args.practice_rule in practice.GAP_RULES:
+                paired.support_gap = source_support.gap(paired.updates.eligible)
             row["practice"] = paired.log()
         if split is not None:
             row["joint_tracker"] = {

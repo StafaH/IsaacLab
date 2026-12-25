@@ -282,6 +282,17 @@ class TrackingSupport:
         history.values.masked_fill_(done[:, None, None], 0.0)
         history.previous.masked_fill_(done, -1)
 
+    def gap(self, eligible):
+        """Prefer a demonstrated hand-to-foot transition the course actor still misses.
+
+        Compare episode rates by cross multiplication. Missing cohorts and tasks
+        without a hand demonstration tie at zero. Course trial outcomes are not inputs.
+        """
+        counts = self.totals.view(2, -1, 6)[:, eligible].long()
+        student, tracker = counts.unbind(0)
+        difference = tracker[:, 5] * student[:, 0] - student[:, 5] * tracker[:, 0]
+        return difference.sign().float()
+
     def log(self):
         per_actor = self.totals.view(2, -1, 6)[:, self.ids].long().tolist()
         self.totals.zero_()

@@ -69,7 +69,7 @@ prefix=$out/${method}_s$seed
 share=0.25
 case "$method" in
     uniform|transfer|progress|deficit|height) opts=(--allocation "$method") ;;
-    paired_verified|paired_shuffled|paired_uniform|paired_deficit)
+    paired_verified|paired_shuffled|paired_uniform|paired_deficit|paired_support_gap|paired_shuffled_gap)
         opts=(--allocation deficit --ladder 0,1,2,3,4 --practice_rule "${method#paired_}" --stop_practice --route_preview)
         ;;
     height_static) opts=(--allocation height --fixed_walk) ;;

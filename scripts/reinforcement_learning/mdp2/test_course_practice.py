@@ -27,7 +27,7 @@ from course_practice import (
 )
 from hybrid_ppo import HybridPPO
 from probe_motion_dynamics import BODY, JOINTS, STEPS
-from score_paired_practice import check_weights
+from score_paired_practice import check_support_gap, check_weights
 
 
 @pytest.mark.parametrize("preview", [0, 3])
@@ -68,6 +68,29 @@ def test_audit_distinguishes_a_uniform_warmup_tied_priorities_and_misassigned_cr
         check_weights("verified", shuffled, priority)
     with pytest.raises(ValueError, match="preceding"):
         check_weights("verified", verified, None)
+
+
+def test_support_gap_prefers_higher_tracker_rates_and_preserves_mass_in_shuffled_control():
+    from course_support import TrackingSupport
+
+    library = torch.zeros(4, 9)
+    library[:, 0] = torch.tensor([1, 3, 4, 6])
+    audit = TrackingSupport(library, 7, 4)
+    tasks = torch.tensor([6, 4, 2, 1, 3])
+    for role, pairs in enumerate(([(8, 2), (2, 1), (2, 1), (0, 0)], [(2, 1), (6, 2), (4, 2), (1, 1)])):
+        for task, (attempts, successes) in zip(audit.ids, pairs):
+            audit.totals[task + role * 7] = torch.tensor([attempts] * 5 + [successes])
+    scores = audit.gap(tasks)
+    torch.testing.assert_close(scores, torch.tensor([0.0, 0.0, 0.0, 1.0, -1.0]))
+    report = audit.log()
+    check_support_gap(report, tasks.tolist(), scores.numpy())
+    with pytest.raises(ValueError, match="transfer gap"):
+        check_support_gap(report, tasks.tolist(), -scores.numpy())
+    assert not audit.gap(tasks).any()
+    generator = torch.Generator().manual_seed(223)
+    for rule in ("support_gap", "shuffled_gap"):
+        weights = practice_weights(rule, scores, None, generator)
+        check_weights(rule, weights.numpy(), scores.numpy())
 
 
 def test_preview_rotates_the_next_leg_and_hides_motion_and_terminal_frames():
