@@ -117,6 +117,7 @@
             ["IsaacContrib-Lift-Cube-OpenArm", "rl_games,rsl_rl", "", "", "", "environment-previews/openarm_uni_lift.jpg", {}, {}, {"||": ["ovphysx"]}],
             ["IsaacContrib-Multitask-Manipulation", "rsl_rl", "", "", "", "environment-previews/multitask_manipulation.jpg", {}, {}, {"||": ["ovphysx"]}],
             ["IsaacContrib-NIST-Franka", "rsl_rl", "", "", "", "environment-previews/nist_franka.jpg", {}, {}, {"||": []}],
+            ["IsaacContrib-NIST-Franka-MDP2", "rsl_rl", "", "", "", "environment-previews/nist_franka.jpg", {}, {}, {"||": []}],
             ["IsaacContrib-Navigation-Flat-AnymalC", "rsl_rl,skrl", "", "", "", "environment-previews/anymal_c_nav.jpg", {}, {}, {"||": ["ovphysx"]}],
             ["IsaacContrib-NutPour-GR1T2-Pink-IK-Abs", "", "", "", "", "environment-previews/gr1_nut_pour.jpg", {}, {}, {"||": ["ovphysx"]}],
             ["IsaacContrib-Open-Drawer-Franka-IK-Abs", "rsl_rl", "newton_mjwarp,newton_steel,ovphysx", "", "", "environment-previews/franka_open_drawer.jpg", {}, {}, {"newton_mjwarp||": [], "newton_steel||": [], "ovphysx||": ["ovphysx"], "||": []}],
